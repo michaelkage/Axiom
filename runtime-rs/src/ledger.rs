@@ -107,6 +107,16 @@ mod tests {
     }
 
     #[test]
+    fn signed_event_detects_payload_tampering() {
+        let key = [3_u8; 32];
+        let mut event = sign_event(&key, "e2", "j1", 2, "STATE_TRANSITION", 11,
+            "runtime", "abc", Some("previous".into()), br#"{\"to\":\"QUEUED\"}"#).unwrap();
+        verify_event(&key, &event).unwrap();
+        event.payload_hex = hex::encode(br#"{\"to\":\"COMMITTED\"}"#);
+        assert!(verify_event(&key, &event).is_err());
+    }
+
+    #[test]
     fn short_signing_key_is_rejected() {
         assert!(sign_event(&[1; 16], "e", "j", 1, "X", 1, "runtime", "h", None, b"").is_err());
     }
