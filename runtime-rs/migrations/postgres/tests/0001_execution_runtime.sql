@@ -26,7 +26,7 @@ BEGIN
 
     v_sequence := axiom_append_event(
         v_job, v_event_2, 'VALIDATION_COMPLETED', 'runtime', NULL,
-        repeat('a', 64)::char(64), repeat('1', 64)::char(64), '{"valid":true}'::jsonb,
+        repeat('a', 64)::char(64), repeat('2', 64)::char(64), '{"valid":true}'::jsonb,
         convert_to('{"valid":true}', 'UTF8'), repeat('3', 64)::char(64), repeat('4', 64)::char(64),
         decode('ddeeff', 'hex'), 'test-key', clock_timestamp(), 'QUEUED'
     );
