@@ -393,6 +393,25 @@ mod tests {
         assert!(matches!(store.verify_ledger(job.job_id), Err(RuntimeError::Integrity(_))));
     }
 
+
+    #[test]
+    fn lease_never_outlives_job_and_expired_lease_can_be_cleaned_up() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let mut job = contract();
+        job.expires_at_ms = Some(110);
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
+        store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+
+        let lease = store.acquire_lease(job.job_id, "worker-a", 104, 10_000).unwrap().unwrap();
+        assert_eq!(lease.expires_at_ms, 110);
+        store.validate_lease(&lease, 109).unwrap();
+        assert!(matches!(store.validate_lease(&lease, 110), Err(RuntimeError::LeaseLost)));
+        assert!(matches!(store.renew_lease(&lease, 110, 10), Err(RuntimeError::LeaseLost)));
+        store.release_lease(&lease, 110).unwrap();
+    }
+
     #[test]
     fn expired_lease_is_replaced_with_higher_fence() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
