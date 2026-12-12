@@ -343,6 +343,39 @@ mod tests {
     }
 
     #[test]
+    fn stale_worker_cannot_validate_or_release_new_lease() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let job = contract();
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
+        store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        let first = store.acquire_lease(job.job_id, "worker-a", 104, 10).unwrap().unwrap();
+        store.validate_lease(&first, 105).unwrap();
+        let second = store.acquire_lease(job.job_id, "worker-b", 115, 10).unwrap().unwrap();
+        assert!(matches!(store.validate_lease(&first, 116), Err(RuntimeError::LeaseLost)));
+        assert!(matches!(store.release_lease(&first, 116), Err(RuntimeError::LeaseLost)));
+        store.validate_lease(&second, 116).unwrap();
+        store.release_lease(&second, 116).unwrap();
+        assert!(matches!(store.validate_lease(&second, 117), Err(RuntimeError::LeaseLost)));
+    }
+
+    #[test]
+    fn ledger_verification_detects_deleted_suffix() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let job = contract();
+        let snapshot = store.submit(&job).unwrap();
+        store.verify_ledger(job.job_id).unwrap();
+        let connection = store.connection.lock().unwrap();
+        connection.execute(
+            "DELETE FROM events WHERE job_id=?1 AND sequence=?2",
+            params![job.job_id.to_string(), snapshot.sequence],
+        ).unwrap();
+        drop(connection);
+        assert!(matches!(store.verify_ledger(job.job_id), Err(RuntimeError::Integrity(_))));
+    }
+
+    #[test]
     fn expired_lease_is_replaced_with_higher_fence() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
         let job = contract();
