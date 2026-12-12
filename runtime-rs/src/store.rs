@@ -197,17 +197,55 @@ impl JobStore {
         let expires = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
         let connection = self.connection.lock().map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
         let changed = connection.execute(
-            "UPDATE leases SET expires_at_ms=?1 WHERE job_id=?2 AND lease_id=?3 AND fencing_token=?4 AND expires_at_ms>?5",
-            params![expires, lease.job_id.to_string(), lease.lease_id.to_string(), lease.fencing_token, now_ms],
+            "UPDATE leases SET expires_at_ms=?1
+             WHERE job_id=?2 AND attempt_id=?3 AND lease_id=?4 AND worker_id=?5
+               AND fencing_token=?6 AND expires_at_ms>?7",
+            params![expires, lease.job_id.to_string(), lease.attempt_id.to_string(),
+                lease.lease_id.to_string(), lease.worker_id, lease.fencing_token, now_ms],
         )?;
         if changed != 1 { return Err(RuntimeError::LeaseLost); }
         Ok(Lease { expires_at_ms: expires, ..lease.clone() })
     }
 
+    /// Checks that a lease is the current, unexpired owner of the job.
+    /// Call this at every privileged mutation boundary, not just before work starts.
+    pub fn validate_lease(&self, lease: &Lease, now_ms: i64) -> RuntimeResult<()> {
+        let connection = self.connection.lock()
+            .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let valid: bool = connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM leases
+                WHERE job_id=?1 AND attempt_id=?2 AND lease_id=?3 AND worker_id=?4
+                  AND fencing_token=?5 AND expires_at_ms>?6
+             )",
+            params![lease.job_id.to_string(), lease.attempt_id.to_string(),
+                lease.lease_id.to_string(), lease.worker_id, lease.fencing_token, now_ms],
+            |row| row.get(0),
+        )?;
+        if valid { Ok(()) } else { Err(RuntimeError::LeaseLost) }
+    }
+
+    /// Releases only the exact lease supplied. A stale worker cannot release
+    /// a newer worker's lease because all ownership fields participate in the predicate.
+    pub fn release_lease(&self, lease: &Lease, now_ms: i64) -> RuntimeResult<()> {
+        let connection = self.connection.lock()
+            .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let changed = connection.execute(
+            "DELETE FROM leases
+             WHERE job_id=?1 AND attempt_id=?2 AND lease_id=?3 AND worker_id=?4
+               AND fencing_token=?5 AND expires_at_ms>?6",
+            params![lease.job_id.to_string(), lease.attempt_id.to_string(),
+                lease.lease_id.to_string(), lease.worker_id, lease.fencing_token, now_ms],
+        )?;
+        if changed == 1 { Ok(()) } else { Err(RuntimeError::LeaseLost) }
+    }
+
     pub fn verify_ledger(&self, job_id: Uuid) -> RuntimeResult<()> {
         let connection = self.connection.lock().map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
-        let expected_contract: String = connection.query_row("SELECT contract_hash FROM jobs WHERE job_id=?1",
-            params![job_id.to_string()], |r| r.get(0)).optional()?.ok_or(RuntimeError::JobNotFound)?;
+        let (expected_contract, recorded_sequence): (String, u64) = connection.query_row(
+            "SELECT contract_hash,sequence FROM jobs WHERE job_id=?1",
+            params![job_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?))
+        ).optional()?.ok_or(RuntimeError::JobNotFound)?;
         let mut statement = connection.prepare("SELECT event_json FROM events WHERE job_id=?1 ORDER BY sequence ASC")?;
         let rows = statement.query_map(params![job_id.to_string()], |row| row.get::<_, String>(0))?;
         let mut expected_sequence = 1_u64;
@@ -215,11 +253,21 @@ impl JobStore {
         for row in rows {
             let event: LedgerEvent = serde_json::from_str(&row?)?;
             verify_event(&self.signing_key, &event)?;
-            if event.contract_hash != expected_contract || event.sequence != expected_sequence || event.previous_hash != previous {
-                return Err(RuntimeError::Integrity("ledger contract, sequence or hash-chain mismatch".into()));
+            if event.job_id != job_id.to_string()
+                || event.contract_hash != expected_contract
+                || event.sequence != expected_sequence
+                || event.previous_hash != previous
+            {
+                return Err(RuntimeError::Integrity("ledger identity, contract, sequence or hash-chain mismatch".into()));
             }
             previous = Some(event.event_hash);
             expected_sequence += 1;
+        }
+        let verified_count = expected_sequence - 1;
+        if verified_count != recorded_sequence {
+            return Err(RuntimeError::Integrity(format!(
+                "ledger suffix missing or sequence mismatch: verified {verified_count}, recorded {recorded_sequence}"
+            )));
         }
         Ok(())
     }
