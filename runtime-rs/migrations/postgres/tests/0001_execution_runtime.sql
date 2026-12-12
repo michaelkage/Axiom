@@ -43,7 +43,7 @@ BEGIN
     BEGIN
         PERFORM axiom_append_event(
             v_job, '20000000-0000-4000-8000-000000000003', 'ILLEGAL', 'runtime', NULL,
-            repeat('a', 64)::char(64), repeat('3', 64)::char(64), '{}'::jsonb, convert_to('{}', 'UTF8'),
+            repeat('a', 64)::char(64), repeat('4', 64)::char(64), '{}'::jsonb, convert_to('{}', 'UTF8'),
             repeat('5', 64)::char(64), repeat('6', 64)::char(64), decode('aa', 'hex'),
             'test-key', clock_timestamp(), 'COMMITTED'
         );
