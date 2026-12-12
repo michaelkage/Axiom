@@ -17,6 +17,8 @@ pub struct LedgerEvent {
     pub contract_hash: String,
     pub previous_hash: Option<String>,
     pub payload_digest: String,
+    /// Hex-encoded event payload. The signed digest is recomputed from these bytes on verification.
+    pub payload_hex: String,
     pub event_hash: String,
     pub signature: String,
 }
@@ -52,6 +54,7 @@ pub fn sign_event(
 ) -> RuntimeResult<LedgerEvent> {
     if key.len() < 32 { return Err(RuntimeError::Crypto); }
     let payload_digest = digest(payload);
+    let payload_hex = hex::encode(payload);
     let body = EventBody {
         event_id, job_id, sequence, event_type, occurred_at_ms, actor,
         contract_hash, previous_hash: &previous_hash, payload_digest: &payload_digest,
@@ -64,12 +67,17 @@ pub fn sign_event(
     Ok(LedgerEvent {
         event_id: event_id.into(), job_id: job_id.into(), sequence, event_type: event_type.into(),
         occurred_at_ms, actor: actor.into(), contract_hash: contract_hash.into(),
-        previous_hash, payload_digest, event_hash, signature,
+        previous_hash, payload_digest, payload_hex, event_hash, signature,
     })
 }
 
 pub fn verify_event(key: &[u8], event: &LedgerEvent) -> RuntimeResult<()> {
     if key.len() < 32 { return Err(RuntimeError::Crypto); }
+    let payload = hex::decode(&event.payload_hex)
+        .map_err(|_| RuntimeError::Integrity("invalid event payload encoding".into()))?;
+    if digest(&payload) != event.payload_digest {
+        return Err(RuntimeError::Integrity("event payload digest mismatch".into()));
+    }
     let body = EventBody {
         event_id: &event.event_id, job_id: &event.job_id, sequence: event.sequence,
         event_type: &event.event_type, occurred_at_ms: event.occurred_at_ms,
