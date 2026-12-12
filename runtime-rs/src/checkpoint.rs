@@ -30,11 +30,12 @@ impl LedgerCheckpoint {
         if key.len() < 32 || job_id.is_empty() || through_sequence == 0 || terminal_event_hash.len() != 64 || !terminal_event_hash.bytes().all(|b| b.is_ascii_hexdigit()) || key_id.is_empty() {
             return Err(RuntimeError::Crypto);
         }
-        let body = CheckpointBody { job_id, through_sequence, terminal_event_hash, key_id, created_at_ms };
+        let normalized_hash = terminal_event_hash.to_ascii_lowercase();
+        let body = CheckpointBody { job_id, through_sequence, terminal_event_hash: &normalized_hash, key_id, created_at_ms };
         let canonical = serde_json::to_vec(&body)?;
         let mut mac = HmacSha256::new_from_slice(key).map_err(|_| RuntimeError::Crypto)?;
         mac.update(&canonical);
-        Ok(Self { job_id: job_id.into(), through_sequence, terminal_event_hash: terminal_event_hash.to_ascii_lowercase(), key_id: key_id.into(), created_at_ms, signature_hex: hex::encode(mac.finalize().into_bytes()) })
+        Ok(Self { job_id: job_id.into(), through_sequence, terminal_event_hash: normalized_hash, key_id: key_id.into(), created_at_ms, signature_hex: hex::encode(mac.finalize().into_bytes()) })
     }
 
     pub fn verify(&self, key: &[u8]) -> RuntimeResult<()> {
@@ -66,6 +67,8 @@ mod tests {
         let key = [0x5a; 32];
         let checkpoint = LedgerCheckpoint::sign(&key, "job-1", 7, &"ab".repeat(32), "runtime-key-1", 1234).unwrap();
         checkpoint.verify(&key).unwrap();
+        let uppercase = LedgerCheckpoint::sign(&key, "job-1", 7, &"AB".repeat(32), "runtime-key-1", 1234).unwrap();
+        uppercase.verify(&key).unwrap();
         let mut altered = checkpoint.clone(); altered.through_sequence = 8; assert!(altered.verify(&key).is_err());
         let mut altered = checkpoint; altered.terminal_event_hash = "cd".repeat(32); assert!(altered.verify(&key).is_err());
     }
