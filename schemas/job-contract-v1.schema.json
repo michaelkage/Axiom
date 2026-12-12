@@ -1,0 +1,272 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axiom.local/schemas/job-contract-v1.json",
+  "title": "Axiom Job Contract v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "job_id",
+    "idempotency_key",
+    "tenant_id",
+    "created_at_ms",
+    "description",
+    "desired_outcome",
+    "plugin_id",
+    "plugin_version",
+    "trigger",
+    "budget",
+    "isolation",
+    "max_attempts",
+    "criteria",
+    "commit_mode",
+    "target",
+    "labels"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "job_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "tenant_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "created_at_ms": {
+      "type": "integer"
+    },
+    "expires_at_ms": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16384
+    },
+    "desired_outcome": {},
+    "plugin_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plugin_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "trigger": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "immediate",
+                "manual",
+                "device_idle",
+                "charging",
+                "network_available"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "timestamp_ms"
+          ],
+          "properties": {
+            "kind": {
+              "const": "scheduled"
+            },
+            "timestamp_ms": {
+              "type": "integer"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "job_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "dependency_complete"
+            },
+            "job_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      ]
+    },
+    "budget": {
+      "type": "object",
+      "required": [
+        "max_wall_time_ms",
+        "max_cpu_time_ms",
+        "max_memory_bytes",
+        "max_storage_bytes",
+        "max_network_bytes",
+        "max_tokens",
+        "max_processes",
+        "max_concurrent_children",
+        "max_retries"
+      ],
+      "properties": {
+        "max_wall_time_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_cpu_time_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_memory_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_storage_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_network_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_processes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_concurrent_children": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_retries": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "isolation": {
+      "type": "object",
+      "required": [
+        "filesystem",
+        "network",
+        "allow_production_writes"
+      ],
+      "properties": {
+        "filesystem": {
+          "enum": [
+            "ephemeral",
+            "snapshot",
+            "git_worktree"
+          ]
+        },
+        "network": {
+          "oneOf": [
+            {
+              "type": "string",
+              "const": "deny"
+            },
+            {
+              "type": "object",
+              "required": [
+                "allowlist"
+              ],
+              "properties": {
+                "allowlist": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "allow_production_writes": {
+          "const": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "max_attempts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    },
+    "criteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "configuration",
+          "required"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "artifact_integrity",
+              "json_schema",
+              "unit_test",
+              "integration_test",
+              "static_analysis",
+              "diff_assertion",
+              "security_policy"
+            ]
+          },
+          "configuration": {},
+          "required": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "commit_mode": {
+      "enum": [
+        "automatic",
+        "human_approval",
+        "never"
+      ]
+    },
+    "target": {
+      "type": "string",
+      "minLength": 1
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    }
+  }
+}
