@@ -178,7 +178,11 @@ impl JobStore {
         };
         let attempt_id = Uuid::new_v4();
         let lease_id = Uuid::new_v4();
-        let expires_at_ms = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+        let requested_expiry = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+        let expires_at_ms = expires_at.map_or(requested_expiry, |job_expiry| requested_expiry.min(job_expiry));
+        if expires_at_ms <= now_ms {
+            return Err(RuntimeError::InvalidContract("job expires before lease can be acquired".into()));
+        }
         tx.execute(
             "INSERT INTO leases(job_id,attempt_id,lease_id,worker_id,fencing_token,expires_at_ms)
              VALUES(?1,?2,?3,?4,?5,?6)
@@ -194,8 +198,20 @@ impl JobStore {
 
     pub fn renew_lease(&self, lease: &Lease, now_ms: i64, ttl_ms: u64) -> RuntimeResult<Lease> {
         if ttl_ms == 0 { return Err(RuntimeError::InvalidContract("lease ttl must be non-zero".into())); }
-        let expires = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
         let connection = self.connection.lock().map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let job_expiry: Option<i64> = connection.query_row(
+            "SELECT expires_at_ms FROM jobs WHERE job_id=?1",
+            params![lease.job_id.to_string()],
+            |row| row.get(0),
+        ).optional()?.ok_or(RuntimeError::JobNotFound)?;
+        if job_expiry.is_some_and(|expiry| expiry <= now_ms) {
+            return Err(RuntimeError::LeaseLost);
+        }
+        let requested_expiry = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+        let expires = job_expiry.map_or(requested_expiry, |expiry| requested_expiry.min(expiry));
+        if expires <= now_ms {
+            return Err(RuntimeError::LeaseLost);
+        }
         let changed = connection.execute(
             "UPDATE leases SET expires_at_ms=?1
              WHERE job_id=?2 AND attempt_id=?3 AND lease_id=?4 AND worker_id=?5
@@ -217,6 +233,8 @@ impl JobStore {
                 SELECT 1 FROM leases
                 WHERE job_id=?1 AND attempt_id=?2 AND lease_id=?3 AND worker_id=?4
                   AND fencing_token=?5 AND expires_at_ms>?6
+                  AND EXISTS (SELECT 1 FROM jobs WHERE jobs.job_id=leases.job_id
+                              AND (jobs.expires_at_ms IS NULL OR jobs.expires_at_ms>?6))
              )",
             params![lease.job_id.to_string(), lease.attempt_id.to_string(),
                 lease.lease_id.to_string(), lease.worker_id, lease.fencing_token, now_ms],
@@ -233,9 +251,9 @@ impl JobStore {
         let changed = connection.execute(
             "DELETE FROM leases
              WHERE job_id=?1 AND attempt_id=?2 AND lease_id=?3 AND worker_id=?4
-               AND fencing_token=?5 AND expires_at_ms>?6",
+               AND fencing_token=?5",
             params![lease.job_id.to_string(), lease.attempt_id.to_string(),
-                lease.lease_id.to_string(), lease.worker_id, lease.fencing_token, now_ms],
+                lease.lease_id.to_string(), lease.worker_id, lease.fencing_token],
         )?;
         if changed == 1 { Ok(()) } else { Err(RuntimeError::LeaseLost) }
     }
