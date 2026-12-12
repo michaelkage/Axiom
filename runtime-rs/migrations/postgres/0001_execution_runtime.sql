@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS axiom_job_events (
     contract_hash CHAR(64) NOT NULL,
     previous_hash CHAR(64),
     payload JSONB NOT NULL,
+    payload_bytes BYTEA NOT NULL,
     payload_digest CHAR(64) NOT NULL,
     event_hash CHAR(64) NOT NULL,
     signature BYTEA NOT NULL,
@@ -187,6 +188,7 @@ CREATE OR REPLACE FUNCTION axiom_append_event(
     p_contract_hash CHAR(64),
     p_previous_hash CHAR(64),
     p_payload JSONB,
+    p_payload_bytes BYTEA,
     p_payload_digest CHAR(64),
     p_event_hash CHAR(64),
     p_signature BYTEA,
@@ -231,28 +233,44 @@ BEGIN
         RAISE EXCEPTION 'event predecessor mismatch';
     END IF;
 
+    IF p_payload_bytes IS NULL OR p_payload_digest IS NULL OR length(p_payload_digest) <> 64
+       OR p_event_hash IS NULL OR length(p_event_hash) <> 64 THEN
+        RAISE EXCEPTION 'invalid event payload or digest envelope';
+    END IF;
+
     IF p_new_state IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM (
             VALUES
-            ('RECEIVED'),('VALIDATING'),('QUEUED'),('WAITING_FOR_TRIGGER'),
-            ('ADMITTED'),('SANDBOX_CREATING'),('EXECUTING'),('OUTPUT_SEALED'),
-            ('VERIFYING'),('REPAIR_PENDING'),('AWAITING_APPROVAL'),
-            ('READY_TO_COMMIT'),('COMMITTING'),('COMMITTED'),('QUARANTINED'),
-            ('PAUSED'),('CANCEL_REQUESTED'),('RETRY_WAIT'),('EXPIRED'),
-            ('ROLLING_BACK'),('ROLLED_BACK')
-        ) AS states(state)
-        WHERE states.state = p_new_state
+            ('RECEIVED','VALIDATING'),
+            ('VALIDATING','QUEUED'),('VALIDATING','QUARANTINED'),
+            ('QUEUED','WAITING_FOR_TRIGGER'),('QUEUED','ADMITTED'),('QUEUED','EXPIRED'),('QUEUED','CANCEL_REQUESTED'),
+            ('WAITING_FOR_TRIGGER','ADMITTED'),('WAITING_FOR_TRIGGER','EXPIRED'),('WAITING_FOR_TRIGGER','CANCEL_REQUESTED'),
+            ('ADMITTED','SANDBOX_CREATING'),('ADMITTED','RETRY_WAIT'),('ADMITTED','CANCEL_REQUESTED'),('ADMITTED','EXPIRED'),
+            ('SANDBOX_CREATING','EXECUTING'),('SANDBOX_CREATING','RETRY_WAIT'),('SANDBOX_CREATING','QUARANTINED'),('SANDBOX_CREATING','CANCEL_REQUESTED'),
+            ('EXECUTING','OUTPUT_SEALED'),('EXECUTING','RETRY_WAIT'),('EXECUTING','QUARANTINED'),('EXECUTING','CANCEL_REQUESTED'),
+            ('OUTPUT_SEALED','VERIFYING'),('OUTPUT_SEALED','QUARANTINED'),
+            ('VERIFYING','READY_TO_COMMIT'),('VERIFYING','AWAITING_APPROVAL'),('VERIFYING','REPAIR_PENDING'),('VERIFYING','QUARANTINED'),
+            ('REPAIR_PENDING','ADMITTED'),('REPAIR_PENDING','QUARANTINED'),('REPAIR_PENDING','CANCEL_REQUESTED'),
+            ('AWAITING_APPROVAL','READY_TO_COMMIT'),('AWAITING_APPROVAL','QUARANTINED'),('AWAITING_APPROVAL','CANCEL_REQUESTED'),('AWAITING_APPROVAL','EXPIRED'),
+            ('READY_TO_COMMIT','COMMITTING'),('READY_TO_COMMIT','QUARANTINED'),('READY_TO_COMMIT','CANCEL_REQUESTED'),('READY_TO_COMMIT','EXPIRED'),
+            ('COMMITTING','COMMITTED'),('COMMITTING','RETRY_WAIT'),('COMMITTING','QUARANTINED'),('COMMITTING','ROLLING_BACK'),
+            ('RETRY_WAIT','ADMITTED'),('RETRY_WAIT','QUARANTINED'),('RETRY_WAIT','EXPIRED'),('RETRY_WAIT','CANCEL_REQUESTED'),
+            ('PAUSED','QUEUED'),('PAUSED','WAITING_FOR_TRIGGER'),('PAUSED','CANCEL_REQUESTED'),('PAUSED','EXPIRED'),
+            ('CANCEL_REQUESTED','ROLLING_BACK'),('CANCEL_REQUESTED','ROLLED_BACK'),('CANCEL_REQUESTED','QUARANTINED'),
+            ('ROLLING_BACK','ROLLED_BACK'),('ROLLING_BACK','QUARANTINED')
+        ) AS transitions(from_state, to_state)
+        WHERE transitions.from_state = v_state AND transitions.to_state = p_new_state
     ) THEN
-        RAISE EXCEPTION 'invalid job state';
+        RAISE EXCEPTION 'invalid job state transition: % -> %', v_state, p_new_state;
     END IF;
 
     INSERT INTO axiom_job_events (
         job_id, sequence, event_id, event_type, actor, attempt_id,
-        contract_hash, previous_hash, payload, payload_digest, event_hash,
+        contract_hash, previous_hash, payload, payload_bytes, payload_digest, event_hash,
         signature, key_id, occurred_at
     ) VALUES (
         p_job_id, v_sequence + 1, p_event_id, p_event_type, p_actor, p_attempt_id,
-        p_contract_hash, p_previous_hash, p_payload, p_payload_digest, p_event_hash,
+        p_contract_hash, p_previous_hash, p_payload, p_payload_bytes, p_payload_digest, p_event_hash,
         p_signature, p_key_id, p_occurred_at
     );
 
@@ -326,7 +344,7 @@ REVOKE ALL ON axiom_job_events, axiom_worker_leases,
     axiom_ledger_checkpoints, axiom_outbox, axiom_inbox,
     axiom_artifacts, axiom_jobs FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_append_event(
-    UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, CHAR, CHAR, BYTEA, TEXT,
+    UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT,
     TIMESTAMPTZ, TEXT
 ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
