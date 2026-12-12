@@ -301,7 +301,7 @@ $$;
 -- Also reject TRUNCATE. Table privileges must still be restricted because
 -- owners/superusers can disable triggers or alter the schema.
 CREATE OR REPLACE FUNCTION axiom_reject_event_truncate()
-RETURNS TRIGGER LANGUAGE plpgsql AS $
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'axiom_job_events is append-only';
 END;
@@ -314,7 +314,7 @@ FOR EACH STATEMENT EXECUTE FUNCTION axiom_reject_event_truncate();
 
 -- Events are append-only. Grant the application role INSERT/SELECT, never UPDATE/DELETE.
 CREATE OR REPLACE FUNCTION axiom_reject_event_mutation()
-RETURNS TRIGGER LANGUAGE plpgsql AS $
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'axiom_job_events is append-only';
 END;
