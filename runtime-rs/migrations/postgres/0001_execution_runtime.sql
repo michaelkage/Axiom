@@ -173,6 +173,140 @@ AS $
     SELECT EXISTS (SELECT 1 FROM removed);
 $;
 
+
+-- Appending an event is one transaction: lock the job, validate the expected
+-- sequence and predecessor, insert the event, advance job state, and enqueue
+-- the publication record. Cryptographic verification remains in the trusted
+-- runtime/service layer; this function enforces database-side ordering.
+CREATE OR REPLACE FUNCTION axiom_append_event(
+    p_job_id UUID,
+    p_event_id UUID,
+    p_event_type TEXT,
+    p_actor TEXT,
+    p_attempt_id UUID,
+    p_contract_hash CHAR(64),
+    p_previous_hash CHAR(64),
+    p_payload JSONB,
+    p_payload_digest CHAR(64),
+    p_event_hash CHAR(64),
+    p_signature BYTEA,
+    p_key_id TEXT,
+    p_occurred_at TIMESTAMPTZ,
+    p_new_state TEXT DEFAULT NULL
+) RETURNS BIGINT
+LANGUAGE plpgsql
+AS $
+DECLARE
+    v_sequence BIGINT;
+    v_current_hash CHAR(64);
+    v_contract_hash CHAR(64);
+    v_state TEXT;
+BEGIN
+    SELECT sequence, contract_hash, state
+      INTO v_sequence, v_contract_hash, v_state
+      FROM axiom_jobs
+     WHERE job_id = p_job_id
+     FOR UPDATE;
+
+    IF NOT FOUND THEN RAISE EXCEPTION 'job not found'; END IF;
+    IF p_contract_hash IS DISTINCT FROM v_contract_hash THEN
+        RAISE EXCEPTION 'contract hash mismatch';
+    END IF;
+    IF p_event_id IS NULL OR p_event_type IS NULL OR length(p_event_type) = 0
+       OR p_actor IS NULL OR length(p_actor) = 0
+       OR p_signature IS NULL OR octet_length(p_signature) = 0
+       OR p_key_id IS NULL OR length(p_key_id) = 0 THEN
+        RAISE EXCEPTION 'invalid event envelope';
+    END IF;
+
+    SELECT event_hash INTO v_current_hash
+      FROM axiom_job_events
+     WHERE job_id = p_job_id AND sequence = v_sequence;
+
+    IF v_sequence = 0 THEN
+        IF p_previous_hash IS NOT NULL THEN
+            RAISE EXCEPTION 'first event must not have a predecessor';
+        END IF;
+    ELSIF v_current_hash IS NULL OR p_previous_hash IS DISTINCT FROM v_current_hash THEN
+        RAISE EXCEPTION 'event predecessor mismatch';
+    END IF;
+
+    IF p_new_state IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM (
+            VALUES
+            ('RECEIVED'),('VALIDATING'),('QUEUED'),('WAITING_FOR_TRIGGER'),
+            ('ADMITTED'),('SANDBOX_CREATING'),('EXECUTING'),('OUTPUT_SEALED'),
+            ('VERIFYING'),('REPAIR_PENDING'),('AWAITING_APPROVAL'),
+            ('READY_TO_COMMIT'),('COMMITTING'),('COMMITTED'),('QUARANTINED'),
+            ('PAUSED'),('CANCEL_REQUESTED'),('RETRY_WAIT'),('EXPIRED'),
+            ('ROLLING_BACK'),('ROLLED_BACK')
+        ) AS states(state)
+        WHERE states.state = p_new_state
+    ) THEN
+        RAISE EXCEPTION 'invalid job state';
+    END IF;
+
+    INSERT INTO axiom_job_events (
+        job_id, sequence, event_id, event_type, actor, attempt_id,
+        contract_hash, previous_hash, payload, payload_digest, event_hash,
+        signature, key_id, occurred_at
+    ) VALUES (
+        p_job_id, v_sequence + 1, p_event_id, p_event_type, p_actor, p_attempt_id,
+        p_contract_hash, p_previous_hash, p_payload, p_payload_digest, p_event_hash,
+        p_signature, p_key_id, p_occurred_at
+    );
+
+    UPDATE axiom_jobs
+       SET sequence = v_sequence + 1,
+           state = COALESCE(p_new_state, state),
+           current_attempt_id = COALESCE(p_attempt_id, current_attempt_id)
+     WHERE job_id = p_job_id;
+
+    INSERT INTO axiom_outbox (event_id, topic, payload)
+    VALUES (
+        p_event_id,
+        'axiom.job.event',
+        jsonb_build_object(
+            'job_id', p_job_id,
+            'sequence', v_sequence + 1,
+            'event_id', p_event_id,
+            'event_type', p_event_type,
+            'event_hash', p_event_hash,
+            'key_id', p_key_id
+        )
+    );
+
+    RETURN v_sequence + 1;
+END;
+$;
+
+-- Also reject TRUNCATE. Table privileges must still be restricted because
+-- owners/superusers can disable triggers or alter the schema.
+CREATE OR REPLACE FUNCTION axiom_reject_event_truncate()
+RETURNS TRIGGER LANGUAGE plpgsql AS $
+BEGIN
+    RAISE EXCEPTION 'axiom_job_events is append-only';
+END;
+$;
+
+DROP TRIGGER IF EXISTS axiom_job_events_no_truncate ON axiom_job_events;
+CREATE TRIGGER axiom_job_events_no_truncate
+BEFORE TRUNCATE ON axiom_job_events
+FOR EACH STATEMENT EXECUTE FUNCTION axiom_reject_event_truncate();
+
+-- PUBLIC receives no direct access by default. Provision a dedicated
+-- application role and grant only the operations it needs during deployment.
+REVOKE ALL ON axiom_job_events, axiom_worker_leases,
+    axiom_ledger_checkpoints, axiom_outbox, axiom_inbox,
+    axiom_artifacts, axiom_jobs FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_append_event(
+    UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, CHAR, CHAR, BYTEA, TEXT,
+    TIMESTAMPTZ, TEXT
+) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_release_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
+
 -- Events are append-only. Grant the application role INSERT/SELECT, never UPDATE/DELETE.
 CREATE OR REPLACE FUNCTION axiom_reject_event_mutation()
 RETURNS TRIGGER LANGUAGE plpgsql AS $
