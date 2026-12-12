@@ -8,13 +8,14 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 - Explicit lifecycle state machine with invalid-transition rejection.
 - SQLite WAL persistence, full synchronous durability and transactional event sequencing.
 - Idempotent submission and conflict detection for reused idempotency keys.
-- HMAC-SHA-256 signed append-only per-job event chains and integrity verification.
-- Worker leases with expiry and monotonically increasing fencing tokens.
+- HMAC-SHA-256 signed append-only per-job event chains with retained payload bytes, payload-digest verification, sequence completeness checks and job-identity validation.
+- Worker leases with expiry, monotonically increasing fencing tokens, exact owner/attempt validation, safe renewal and compare-and-delete release.
 - Trigger/resource admission decisions.
 - Content-addressed artifact manifests and integrity verification.
 - Deterministic verifier interfaces and output-bound verification proof signing.
 - Commit authorization checks for proof signature, contract, artifact, base revision and approval binding.
 - A sandbox adapter contract that requires implementations to report enforced controls.
+- PostgreSQL 15+ distributed-coordination migration with database-clock lease acquisition, fencing validation, transactional outbox/inbox tables and append-only event enforcement.
 
 ## Build and test
 
@@ -30,4 +31,4 @@ This is the first kernel milestone, not a completed production execution service
 
 The signing key is supplied by the host and must be protected by OS-backed secret storage, never stored beside SQLite. HMAC is appropriate for local integrity under a protected key; distributed independent verification should use asymmetric signatures and managed key rotation.
 
-SQLite is single-process local coordination. It is not a distributed lease service. Hybrid deployments must use a database-enforced PostgreSQL coordinator before enabling remote workers or shared-target commits.
+SQLite is single-process local coordination. It is not a distributed lease service. Hybrid deployments must use the PostgreSQL coordinator migration in `migrations/postgres/0001_execution_runtime.sql` before enabling remote workers or shared-target commits. The PostgreSQL checkpoint table is only a local index: signed checkpoints still must be exported to an independent trust domain. The SQL migration has not yet been exercised against a live PostgreSQL instance.
