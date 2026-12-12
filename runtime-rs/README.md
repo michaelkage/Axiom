@@ -15,7 +15,8 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 - Deterministic verifier interfaces and output-bound verification proof signing.
 - Commit authorization checks for proof signature, contract, artifact, base revision and approval binding.
 - A sandbox adapter contract that requires implementations to report enforced controls.
-- PostgreSQL 15+ distributed-coordination migration with database-clock lease acquisition, fencing validation, transactional outbox/inbox tables and append-only event enforcement.
+- PostgreSQL 15+ distributed-coordination migration with database-clock lease acquisition, fencing validation, atomic event append/state/outbox transactions, transactional inbox/outbox tables and append-only event enforcement.
+- Signed ledger checkpoint format and compare-and-set external-anchor interface.
 
 ## Build and test
 
@@ -27,7 +28,7 @@ cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::s
 
 ## Explicit limitations
 
-This is the first kernel milestone, not a completed production execution service. No OS sandbox adapter is enabled yet. The WASM host, PostgreSQL coordination, authenticated remote transport, independent checkpoint anchoring, approval UI and target-specific promotion adapters remain subsequent milestones.
+This is the first kernel milestone, not a completed production execution service. No OS sandbox adapter is enabled yet. The WASM host, PostgreSQL coordination, authenticated remote transport, a production independent checkpoint-anchor adapter, approval UI and target-specific promotion adapters remain subsequent milestones.
 
 The signing key is supplied by the host and must be protected by OS-backed secret storage, never stored beside SQLite. HMAC is appropriate for local integrity under a protected key; distributed independent verification should use asymmetric signatures and managed key rotation.
 
