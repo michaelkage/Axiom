@@ -94,7 +94,7 @@ CREATE OR REPLACE FUNCTION axiom_acquire_lease(
     p_ttl_ms BIGINT
 ) RETURNS TABLE (fencing_token BIGINT, expires_at TIMESTAMPTZ)
 LANGUAGE plpgsql
-AS $
+AS $$
 DECLARE
     v_state TEXT;
     v_job_expiry TIMESTAMPTZ;
@@ -135,14 +135,14 @@ BEGIN
 
     IF NOT FOUND THEN RAISE EXCEPTION 'job already has an active lease'; END IF;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION axiom_validate_lease(
     p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
     p_worker_id TEXT, p_fencing_token BIGINT
 ) RETURNS BOOLEAN
 LANGUAGE sql STABLE
-AS $
+AS $$
     SELECT EXISTS (
         SELECT 1 FROM axiom_worker_leases
          WHERE job_id = p_job_id
@@ -152,14 +152,14 @@ AS $
            AND fencing_token = p_fencing_token
            AND expires_at > clock_timestamp()
     );
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION axiom_release_lease(
     p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
     p_worker_id TEXT, p_fencing_token BIGINT
 ) RETURNS BOOLEAN
 LANGUAGE sql
-AS $
+AS $$
     WITH removed AS (
         DELETE FROM axiom_worker_leases
          WHERE job_id = p_job_id
@@ -171,7 +171,7 @@ AS $
         RETURNING 1
     )
     SELECT EXISTS (SELECT 1 FROM removed);
-$;
+$$;
 
 
 -- Appending an event is one transaction: lock the job, validate the expected
@@ -195,7 +195,7 @@ CREATE OR REPLACE FUNCTION axiom_append_event(
     p_new_state TEXT DEFAULT NULL
 ) RETURNS BIGINT
 LANGUAGE plpgsql
-AS $
+AS $$
 DECLARE
     v_sequence BIGINT;
     v_current_hash CHAR(64);
@@ -278,7 +278,7 @@ BEGIN
 
     RETURN v_sequence + 1;
 END;
-$;
+$$;
 
 -- Also reject TRUNCATE. Table privileges must still be restricted because
 -- owners/superusers can disable triggers or alter the schema.
@@ -287,25 +287,12 @@ RETURNS TRIGGER LANGUAGE plpgsql AS $
 BEGIN
     RAISE EXCEPTION 'axiom_job_events is append-only';
 END;
-$;
+$$;
 
 DROP TRIGGER IF EXISTS axiom_job_events_no_truncate ON axiom_job_events;
 CREATE TRIGGER axiom_job_events_no_truncate
 BEFORE TRUNCATE ON axiom_job_events
 FOR EACH STATEMENT EXECUTE FUNCTION axiom_reject_event_truncate();
-
--- PUBLIC receives no direct access by default. Provision a dedicated
--- application role and grant only the operations it needs during deployment.
-REVOKE ALL ON axiom_job_events, axiom_worker_leases,
-    axiom_ledger_checkpoints, axiom_outbox, axiom_inbox,
-    axiom_artifacts, axiom_jobs FROM PUBLIC;
-REVOKE ALL ON FUNCTION axiom_append_event(
-    UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, CHAR, CHAR, BYTEA, TEXT,
-    TIMESTAMPTZ, TEXT
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION axiom_release_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
 
 -- Events are append-only. Grant the application role INSERT/SELECT, never UPDATE/DELETE.
 CREATE OR REPLACE FUNCTION axiom_reject_event_mutation()
@@ -313,7 +300,7 @@ RETURNS TRIGGER LANGUAGE plpgsql AS $
 BEGIN
     RAISE EXCEPTION 'axiom_job_events is append-only';
 END;
-$;
+$$;
 
 DROP TRIGGER IF EXISTS axiom_job_events_no_update ON axiom_job_events;
 CREATE TRIGGER axiom_job_events_no_update
@@ -332,5 +319,19 @@ CREATE TABLE IF NOT EXISTS axiom_ledger_checkpoints (
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     UNIQUE (job_id, through_sequence)
 );
+
+-- PUBLIC receives no direct access by default. Provision a dedicated
+-- application role and grant only the operations it needs during deployment.
+REVOKE ALL ON axiom_job_events, axiom_worker_leases,
+    axiom_ledger_checkpoints, axiom_outbox, axiom_inbox,
+    axiom_artifacts, axiom_jobs FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_append_event(
+    UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, CHAR, CHAR, BYTEA, TEXT,
+    TIMESTAMPTZ, TEXT
+) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_release_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
+
 
 COMMIT;
