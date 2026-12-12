@@ -14,7 +14,7 @@ The implementation lives in `runtime-rs/` and currently provides versioned job c
 
 The local SQLite implementation is authoritative only for one runtime process. A process-local mutex serializes access inside that process; SQLite transactions protect persisted state. A future PostgreSQL adapter must use database-enforced conditional updates/row locks and a shared coordinator clock. A process-local mutex is never a distributed lock.
 
-The event hash chain detects modification and invalid ordering. It cannot independently detect deletion of a valid suffix or rollback to an earlier valid database image. Production rollback detection requires signed checkpoints anchored outside the local database.
+The event hash chain detects modification and invalid ordering. It cannot independently detect deletion of a valid suffix or rollback to an earlier valid database image. The kernel now defines signed ledger checkpoints and a compare-and-set CheckpointAnchor interface. This is only a contract: production rollback detection remains disabled until a durable adapter publishes checkpoints to a separately administered trust domain and verifies the latest anchor before recovery.
 
 The HMAC signing key must be supplied by the host and protected by OS-backed secret storage. A shared HMAC secret is unsuitable for independent third-party verification; hybrid deployments should use asymmetric signatures and managed key rotation.
 
@@ -31,4 +31,4 @@ cargo test --all-targets
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-PostgreSQL coordination, WASM/WASI plugin hosting, remote worker transport, independent checkpoint anchoring, platform sandboxes, target-specific commit adapters and desktop/mobile IPC integration remain explicit follow-on phases.
+The PostgreSQL migration now includes an atomic event append function that serializes on the job row, checks the predecessor hash, advances sequence/state and writes the outbox record in one transaction. It also rejects UPDATE, DELETE and TRUNCATE on the event table and revokes PUBLIC access. Cryptographic event signature verification remains in the trusted runtime/service layer; the migration still requires execution against PostgreSQL 15+ before use. WASM/WASI plugin hosting, authenticated remote worker transport, a real independent checkpoint-anchor adapter, platform sandboxes, target-specific commit adapters and desktop/mobile IPC integration remain explicit follow-on phases.
