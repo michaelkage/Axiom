@@ -13,21 +13,21 @@ BEGIN
     INSERT INTO axiom_jobs (
         job_id, tenant_id, idempotency_key, contract_json, contract_hash, state
     ) VALUES (
-        v_job, 'migration-test', 'append-test', '{}'::jsonb, repeat('a', 64), 'RECEIVED'
+        v_job, 'migration-test', 'append-test', '{}'::jsonb, repeat('a', 64)::char(64), 'RECEIVED'
     );
 
     v_sequence := axiom_append_event(
         v_job, v_event_1, 'VALIDATION_STARTED', 'runtime', NULL,
-        repeat('a', 64), NULL, '{}'::jsonb, convert_to('{}', 'UTF8'),
-        repeat('1', 64), repeat('2', 64), decode('aabbcc', 'hex'),
+        repeat('a', 64)::char(64), NULL, '{}'::jsonb, convert_to('{}', 'UTF8'),
+        repeat('1', 64)::char(64), repeat('2', 64)::char(64), decode('aabbcc', 'hex'),
         'test-key', clock_timestamp(), 'VALIDATING'
     );
     IF v_sequence <> 1 THEN RAISE EXCEPTION 'first event sequence mismatch'; END IF;
 
     v_sequence := axiom_append_event(
         v_job, v_event_2, 'VALIDATION_COMPLETED', 'runtime', NULL,
-        repeat('a', 64), repeat('1', 64), '{"valid":true}'::jsonb,
-        convert_to('{"valid":true}', 'UTF8'), repeat('3', 64), repeat('4', 64),
+        repeat('a', 64)::char(64), repeat('1', 64)::char(64), '{"valid":true}'::jsonb,
+        convert_to('{"valid":true}', 'UTF8'), repeat('3', 64)::char(64), repeat('4', 64)::char(64),
         decode('ddeeff', 'hex'), 'test-key', clock_timestamp(), 'QUEUED'
     );
     IF v_sequence <> 2 THEN RAISE EXCEPTION 'second event sequence mismatch'; END IF;
@@ -43,8 +43,8 @@ BEGIN
     BEGIN
         PERFORM axiom_append_event(
             v_job, '20000000-0000-4000-8000-000000000003', 'ILLEGAL', 'runtime', NULL,
-            repeat('a', 64), repeat('3', 64), '{}'::jsonb, convert_to('{}', 'UTF8'),
-            repeat('5', 64), repeat('6', 64), decode('aa', 'hex'),
+            repeat('a', 64)::char(64), repeat('3', 64)::char(64), '{}'::jsonb, convert_to('{}', 'UTF8'),
+            repeat('5', 64)::char(64), repeat('6', 64)::char(64), decode('aa', 'hex'),
             'test-key', clock_timestamp(), 'COMMITTED'
         );
         RAISE EXCEPTION 'illegal transition unexpectedly succeeded';
