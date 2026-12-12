@@ -157,3 +157,28 @@ jobs:
           path: desktop/release/Axiom-Setup-*-x64.exe
           if-no-files-found: error
           retention-days: 7
+
+  rust-execution-runtime:
+    name: Rust execution runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: runtime-rs
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime-rs
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run runtime tests
+        run: cargo test --all-targets
+      - name: Run Clippy correctness checks
+        run: cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious

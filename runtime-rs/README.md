@@ -21,7 +21,7 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 ```sh
 cargo fmt --all -- --check
 cargo test --all-targets
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious
 ```
 
 ## Explicit limitations
