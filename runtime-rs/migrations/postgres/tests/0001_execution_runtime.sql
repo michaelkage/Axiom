@@ -11,7 +11,9 @@ DECLARE
     v_count BIGINT;
     v_lease_job UUID := '10000000-0000-4000-8000-000000000002';
     v_attempt UUID := '30000000-0000-4000-8000-000000000001';
+    v_attempt_2 UUID := '30000000-0000-4000-8000-000000000002';
     v_lease UUID := '40000000-0000-4000-8000-000000000001';
+    v_lease_2 UUID := '40000000-0000-4000-8000-000000000002';
     v_lease_result RECORD;
     v_submit_result RECORD;
     v_submit_job UUID := '10000000-0000-4000-8000-000000000003';
@@ -118,7 +120,7 @@ BEGIN
         job_id, tenant_id, idempotency_key, contract_json, contract_hash, state, expires_at
     ) VALUES (
         v_lease_job, 'migration-test', 'lease-test', '{}'::jsonb,
-        repeat('b', 64)::char(64), 'ADMITTED', clock_timestamp() + interval '10 seconds'
+        repeat('b', 64)::char(64), 'ADMITTED', clock_timestamp() + interval '1 minute'
     );
 
     SELECT expires_at INTO v_job_expiry FROM axiom_jobs WHERE job_id = v_lease_job;
@@ -142,10 +144,24 @@ BEGIN
         RAISE EXCEPTION 'renewed lease outlived job deadline';
     END IF;
 
+    IF NOT axiom_release_lease(v_lease_job, v_attempt, v_lease, 'worker-test', v_lease_result.fencing_token) THEN
+        RAISE EXCEPTION 'exact-owner active lease release failed';
+    END IF;
+    IF axiom_validate_lease(v_lease_job, v_attempt, v_lease, 'worker-test', v_lease_result.fencing_token) THEN
+        RAISE EXCEPTION 'released lease still validates';
+    END IF;
+
+    SELECT * INTO v_lease_result FROM axiom_acquire_lease(
+        v_lease_job, v_attempt_2, v_lease_2, 'worker-next', 60000
+    );
+    IF v_lease_result.fencing_token <= 1 THEN
+        RAISE EXCEPTION 'fencing token reset after voluntary release';
+    END IF;
+
     UPDATE axiom_worker_leases
        SET expires_at = clock_timestamp() - interval '1 second'
      WHERE job_id = v_lease_job;
-    IF NOT axiom_release_lease(v_lease_job, v_attempt, v_lease, 'worker-test', v_lease_result.fencing_token) THEN
+    IF NOT axiom_release_lease(v_lease_job, v_attempt_2, v_lease_2, 'worker-next', v_lease_result.fencing_token) THEN
         RAISE EXCEPTION 'exact-owner expired lease cleanup failed';
     END IF;
 END;
