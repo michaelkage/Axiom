@@ -135,8 +135,9 @@ BEGIN
     RETURNING current_lease.fencing_token, current_lease.expires_at;
 
     IF NOT FOUND THEN RAISE EXCEPTION 'job already has an active lease'; END IF;
+    UPDATE axiom_jobs SET current_attempt_id = p_attempt_id WHERE job_id = p_job_id;
 END;
-$$;
+$;
 
 
 CREATE OR REPLACE FUNCTION axiom_renew_lease(
@@ -144,7 +145,7 @@ CREATE OR REPLACE FUNCTION axiom_renew_lease(
     p_worker_id TEXT, p_fencing_token BIGINT, p_ttl_ms BIGINT
 ) RETURNS TABLE (fencing_token BIGINT, expires_at TIMESTAMPTZ)
 LANGUAGE plpgsql
-AS $
+AS $$
 BEGIN
     IF p_ttl_ms <= 0 THEN RAISE EXCEPTION 'invalid lease ttl'; END IF;
 
@@ -174,7 +175,7 @@ CREATE OR REPLACE FUNCTION axiom_validate_lease(
     p_worker_id TEXT, p_fencing_token BIGINT
 ) RETURNS BOOLEAN
 LANGUAGE sql VOLATILE
-AS $
+AS $$
     SELECT EXISTS (
         SELECT 1 FROM axiom_worker_leases
          WHERE job_id = p_job_id
