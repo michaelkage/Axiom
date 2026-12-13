@@ -9,6 +9,11 @@ DECLARE
     v_event_2 UUID := '20000000-0000-4000-8000-000000000002';
     v_sequence BIGINT;
     v_count BIGINT;
+    v_lease_job UUID := '10000000-0000-4000-8000-000000000002';
+    v_attempt UUID := '30000000-0000-4000-8000-000000000001';
+    v_lease UUID := '40000000-0000-4000-8000-000000000001';
+    v_lease_result RECORD;
+    v_job_expiry TIMESTAMPTZ;
 BEGIN
     INSERT INTO axiom_jobs (
         job_id, tenant_id, idempotency_key, contract_json, contract_hash, state
@@ -65,6 +70,41 @@ BEGIN
     EXCEPTION WHEN raise_exception THEN
         IF SQLERRM = 'event TRUNCATE unexpectedly succeeded' THEN RAISE; END IF;
     END;
+
+    INSERT INTO axiom_jobs (
+        job_id, tenant_id, idempotency_key, contract_json, contract_hash, state, expires_at
+    ) VALUES (
+        v_lease_job, 'migration-test', 'lease-test', '{}'::jsonb,
+        repeat('b', 64)::char(64), 'ADMITTED', clock_timestamp() + interval '10 seconds'
+    );
+
+    SELECT expires_at INTO v_job_expiry FROM axiom_jobs WHERE job_id = v_lease_job;
+    SELECT * INTO v_lease_result FROM axiom_acquire_lease(
+        v_lease_job, v_attempt, v_lease, 'worker-test', 60000
+    );
+    IF v_lease_result.expires_at > v_job_expiry THEN
+        RAISE EXCEPTION 'lease outlived job deadline';
+    END IF;
+    IF NOT axiom_validate_lease(v_lease_job, v_attempt, v_lease, 'worker-test', v_lease_result.fencing_token) THEN
+        RAISE EXCEPTION 'newly acquired lease did not validate';
+    END IF;
+    IF (SELECT current_attempt_id FROM axiom_jobs WHERE job_id = v_lease_job) <> v_attempt THEN
+        RAISE EXCEPTION 'job current attempt was not updated';
+    END IF;
+
+    SELECT * INTO v_lease_result FROM axiom_renew_lease(
+        v_lease_job, v_attempt, v_lease, 'worker-test', v_lease_result.fencing_token, 60000
+    );
+    IF v_lease_result.expires_at > v_job_expiry THEN
+        RAISE EXCEPTION 'renewed lease outlived job deadline';
+    END IF;
+
+    UPDATE axiom_worker_leases
+       SET expires_at = clock_timestamp() - interval '1 second'
+     WHERE job_id = v_lease_job;
+    IF NOT axiom_release_lease(v_lease_job, v_attempt, v_lease, 'worker-test', v_lease_result.fencing_token) THEN
+        RAISE EXCEPTION 'exact-owner expired lease cleanup failed';
+    END IF;
 END;
 $test$;
 
