@@ -3,7 +3,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{contract::CommitMode, error::{RuntimeError, RuntimeResult}, verifier::CriterionResult};
+use crate::{
+    contract::CommitMode,
+    error::{RuntimeError, RuntimeResult},
+    verifier::CriterionResult,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -17,6 +21,7 @@ pub struct VerificationProof {
     pub base_revision: String,
     pub verifier_version: String,
     pub environment_digest: String,
+    pub commit_mode: CommitMode,
     pub results: Vec<CriterionResult>,
     pub verified_at_ms: i64,
     pub signature: String,
@@ -48,9 +53,82 @@ impl VerificationProof {
 
     fn signing_bytes(&self) -> RuntimeResult<Vec<u8>> {
         Ok(serde_json::to_vec(&(
-            self.verification_id, self.job_id, self.attempt_id, &self.contract_hash,
-            &self.output_digest, &self.base_revision, &self.verifier_version,
-            &self.environment_digest, &self.results, self.verified_at_ms
+            self.verification_id,
+            self.job_id,
+            self.attempt_id,
+            &self.contract_hash,
+            &self.output_digest,
+            &self.base_revision,
+            &self.verifier_version,
+            &self.environment_digest,
+            &self.commit_mode,
+            &self.results,
+            self.verified_at_ms,
+        ))?)
+    }
+}
+
+/// Approval is a separately signed, expiring authorization. The approval key
+/// must be controlled by the approval service, not the execution worker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovalProof {
+    pub approval_id: Uuid,
+    pub approver_id: String,
+    pub job_id: Uuid,
+    pub attempt_id: Uuid,
+    pub contract_hash: String,
+    pub output_digest: String,
+    pub base_revision: String,
+    pub approved_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub nonce: String,
+    pub signature: String,
+}
+
+impl ApprovalProof {
+    pub fn sign(&mut self, key: &[u8]) -> RuntimeResult<()> {
+        if key.len() < 32
+            || self.approver_id.trim().is_empty()
+            || self.nonce.trim().is_empty()
+            || self.expires_at_ms <= self.approved_at_ms
+        {
+            return Err(RuntimeError::InvalidProof);
+        }
+        self.signature.clear();
+        let body = self.signing_bytes()?;
+        let mut mac = HmacSha256::new_from_slice(key).map_err(|_| RuntimeError::Crypto)?;
+        mac.update(&body);
+        self.signature = hex::encode(mac.finalize().into_bytes());
+        Ok(())
+    }
+
+    pub fn verify(&self, key: &[u8]) -> RuntimeResult<()> {
+        if key.len() < 32
+            || self.approver_id.trim().is_empty()
+            || self.nonce.trim().is_empty()
+            || self.expires_at_ms <= self.approved_at_ms
+        {
+            return Err(RuntimeError::InvalidProof);
+        }
+        let body = self.signing_bytes()?;
+        let signature = hex::decode(&self.signature).map_err(|_| RuntimeError::InvalidProof)?;
+        let mut mac = HmacSha256::new_from_slice(key).map_err(|_| RuntimeError::Crypto)?;
+        mac.update(&body);
+        mac.verify_slice(&signature).map_err(|_| RuntimeError::InvalidProof)
+    }
+
+    fn signing_bytes(&self) -> RuntimeResult<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            self.approval_id,
+            &self.approver_id,
+            self.job_id,
+            self.attempt_id,
+            &self.contract_hash,
+            &self.output_digest,
+            &self.base_revision,
+            self.approved_at_ms,
+            self.expires_at_ms,
+            &self.nonce,
         ))?)
     }
 }
@@ -60,7 +138,7 @@ pub struct CommitRequest {
     pub mode: CommitMode,
     pub expected_contract_hash: String,
     pub expected_output_digest: String,
-    pub approval_digest: Option<String>,
+    pub approval: Option<ApprovalProof>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,54 +158,203 @@ pub trait CommitTarget: Send + Sync {
     fn promote(&self, expected_revision: &str, artifact_digest: &str) -> RuntimeResult<String>;
 }
 
-pub fn authorize_commit(proof: &VerificationProof, key: &[u8], request: &CommitRequest,
-    current_base_revision: &str) -> RuntimeResult<()> {
-    proof.verify(key)?;
-    if request.mode == CommitMode::Never { return Err(RuntimeError::InvalidProof); }
-    if proof.contract_hash != request.expected_contract_hash || proof.output_digest != request.expected_output_digest {
+pub fn authorize_commit(
+    proof: &VerificationProof,
+    verifier_key: &[u8],
+    approval_key: Option<&[u8]>,
+    request: &CommitRequest,
+    current_base_revision: &str,
+    now_ms: i64,
+) -> RuntimeResult<()> {
+    proof.verify(verifier_key)?;
+    if proof.commit_mode != request.mode || request.mode == CommitMode::Never {
+        return Err(RuntimeError::InvalidProof);
+    }
+    if proof.contract_hash != request.expected_contract_hash
+        || proof.output_digest != request.expected_output_digest
+    {
         return Err(RuntimeError::InvalidProof);
     }
     if proof.base_revision != current_base_revision {
-        return Err(RuntimeError::Integrity("target base revision changed; rebase and reverify".into()));
+        return Err(RuntimeError::Integrity(
+            "target base revision changed; rebase and reverify".into(),
+        ));
     }
-    if request.mode == CommitMode::HumanApproval && request.approval_digest.as_deref() != Some(proof.output_digest.as_str()) {
-        return Err(RuntimeError::InvalidProof);
+
+    match request.mode {
+        CommitMode::Automatic => {
+            if request.approval.is_some() {
+                return Err(RuntimeError::InvalidProof);
+            }
+        }
+        CommitMode::HumanApproval => {
+            let approval = request.approval.as_ref().ok_or(RuntimeError::InvalidProof)?;
+            let key = approval_key.ok_or(RuntimeError::InvalidProof)?;
+            approval.verify(key)?;
+            if approval.job_id != proof.job_id
+                || approval.attempt_id != proof.attempt_id
+                || approval.contract_hash != proof.contract_hash
+                || approval.output_digest != proof.output_digest
+                || approval.base_revision != proof.base_revision
+                || approval.approved_at_ms > now_ms
+                || approval.expires_at_ms <= now_ms
+            {
+                return Err(RuntimeError::InvalidProof);
+            }
+        }
+        CommitMode::Never => return Err(RuntimeError::InvalidProof),
     }
     Ok(())
 }
 
 pub fn commit_verified<T: CommitTarget>(
-    target: &T, proof: &VerificationProof, key: &[u8], request: &CommitRequest, committed_at_ms: i64,
+    target: &T,
+    proof: &VerificationProof,
+    verifier_key: &[u8],
+    approval_key: Option<&[u8]>,
+    request: &CommitRequest,
+    committed_at_ms: i64,
 ) -> RuntimeResult<CommitReceipt> {
     let current = target.current_revision()?;
-    authorize_commit(proof, key, request, &current)?;
+    authorize_commit(
+        proof,
+        verifier_key,
+        approval_key,
+        request,
+        &current,
+        committed_at_ms,
+    )?;
     let resulting = target.promote(&current, &proof.output_digest)?;
     Ok(CommitReceipt {
-        commit_id: Uuid::new_v4(), job_id: proof.job_id, attempt_id: proof.attempt_id,
-        output_digest: proof.output_digest.clone(), previous_revision: current,
-        resulting_revision: resulting, committed_at_ms,
+        commit_id: Uuid::new_v4(),
+        job_id: proof.job_id,
+        attempt_id: proof.attempt_id,
+        output_digest: proof.output_digest.clone(),
+        previous_revision: current,
+        resulting_revision: resulting,
+        committed_at_ms,
     })
 }
 
-pub fn digest_revision(bytes: &[u8]) -> String { hex::encode(Sha256::digest(bytes)) }
+pub fn digest_revision(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn proof_is_bound_to_output_and_base_revision() {
+
+    fn verified_proof(mode: CommitMode) -> (VerificationProof, [u8; 32]) {
         let key = [4_u8; 32];
         let mut proof = VerificationProof {
-            verification_id: Uuid::new_v4(), job_id: Uuid::new_v4(), attempt_id: Uuid::new_v4(),
-            contract_hash: "contract".into(), output_digest: "sha256:output".into(),
-            base_revision: "rev-1".into(), verifier_version: "1".into(), environment_digest: "env".into(),
-            results: vec![CriterionResult { criterion_id: "tests".into(), passed: true, evidence_digest: "evidence".into(), detail: "passed".into() }],
-            verified_at_ms: 10, signature: String::new(),
+            verification_id: Uuid::new_v4(),
+            job_id: Uuid::new_v4(),
+            attempt_id: Uuid::new_v4(),
+            contract_hash: "contract".into(),
+            output_digest: "sha256:output".into(),
+            base_revision: "rev-1".into(),
+            verifier_version: "1".into(),
+            environment_digest: "env".into(),
+            commit_mode: mode,
+            results: vec![CriterionResult {
+                criterion_id: "tests".into(),
+                passed: true,
+                evidence_digest: "evidence".into(),
+                detail: "passed".into(),
+            }],
+            verified_at_ms: 10,
+            signature: String::new(),
         };
         proof.sign(&key).unwrap();
-        let request = CommitRequest { mode: CommitMode::Automatic, expected_contract_hash: "contract".into(),
-            expected_output_digest: "sha256:output".into(), approval_digest: None };
-        authorize_commit(&proof, &key, &request, "rev-1").unwrap();
-        assert!(authorize_commit(&proof, &key, &request, "rev-2").is_err());
+        (proof, key)
+    }
+
+    #[test]
+    fn proof_binds_output_base_and_commit_policy() {
+        let (proof, key) = verified_proof(CommitMode::Automatic);
+        let request = CommitRequest {
+            mode: CommitMode::Automatic,
+            expected_contract_hash: "contract".into(),
+            expected_output_digest: "sha256:output".into(),
+            approval: None,
+        };
+        authorize_commit(&proof, &key, None, &request, "rev-1", 20).unwrap();
+        assert!(authorize_commit(&proof, &key, None, &request, "rev-2", 20).is_err());
+
+        let mut changed_policy = proof.clone();
+        changed_policy.commit_mode = CommitMode::HumanApproval;
+        assert!(changed_policy.verify(&key).is_err());
+
+        let bypass = CommitRequest { mode: CommitMode::Automatic, ..request.clone() };
+        let (approval_required_proof, approval_verifier_key) =
+            verified_proof(CommitMode::HumanApproval);
+        assert!(authorize_commit(
+            &approval_required_proof,
+            &approval_verifier_key,
+            None,
+            &bypass,
+            "rev-1",
+            20,
+        ).is_err());
+    }
+
+    #[test]
+    fn human_approval_is_signed_scoped_and_expires() {
+        let (proof, verifier_key) = verified_proof(CommitMode::HumanApproval);
+        let approval_key = [8_u8; 32];
+        let mut approval = ApprovalProof {
+            approval_id: Uuid::new_v4(),
+            approver_id: "user:reviewer-1".into(),
+            job_id: proof.job_id,
+            attempt_id: proof.attempt_id,
+            contract_hash: proof.contract_hash.clone(),
+            output_digest: proof.output_digest.clone(),
+            base_revision: proof.base_revision.clone(),
+            approved_at_ms: 20,
+            expires_at_ms: 100,
+            nonce: "approval-nonce-unique".into(),
+            signature: String::new(),
+        };
+        approval.sign(&approval_key).unwrap();
+        let request = CommitRequest {
+            mode: CommitMode::HumanApproval,
+            expected_contract_hash: proof.contract_hash.clone(),
+            expected_output_digest: proof.output_digest.clone(),
+            approval: Some(approval.clone()),
+        };
+        authorize_commit(
+            &proof,
+            &verifier_key,
+            Some(&approval_key),
+            &request,
+            "rev-1",
+            50,
+        )
+        .unwrap();
+        assert!(authorize_commit(
+            &proof,
+            &verifier_key,
+            Some(&approval_key),
+            &request,
+            "rev-1",
+            100,
+        )
+        .is_err());
+
+        let mut altered = approval;
+        altered.output_digest = "different-output".into();
+        let tampered_request = CommitRequest {
+            approval: Some(altered),
+            ..request
+        };
+        assert!(authorize_commit(
+            &proof,
+            &verifier_key,
+            Some(&approval_key),
+            &tampered_request,
+            "rev-1",
+            50,
+        )
+        .is_err());
     }
 }
