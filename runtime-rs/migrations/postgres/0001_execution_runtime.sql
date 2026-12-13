@@ -100,7 +100,7 @@ DECLARE
     v_state TEXT;
     v_job_expiry TIMESTAMPTZ;
 BEGIN
-    IF p_ttl_ms <= 0 OR p_worker_id IS NULL OR length(p_worker_id) = 0 THEN
+    IF p_ttl_ms <= 0 OR p_attempt_id IS NULL OR p_lease_id IS NULL OR p_worker_id IS NULL OR length(p_worker_id) = 0 THEN
         RAISE EXCEPTION 'invalid lease request';
     END IF;
 
@@ -123,7 +123,7 @@ BEGIN
         (job_id, attempt_id, lease_id, worker_id, fencing_token, expires_at)
     VALUES
         (p_job_id, p_attempt_id, p_lease_id, p_worker_id, 1,
-         clock_timestamp() + (p_ttl_ms * interval '1 millisecond'))
+         LEAST(clock_timestamp() + (p_ttl_ms * interval '1 millisecond'), COALESCE(v_job_expiry, 'infinity'::timestamptz)))
     ON CONFLICT (job_id) DO UPDATE
        SET attempt_id = EXCLUDED.attempt_id,
            lease_id = EXCLUDED.lease_id,
@@ -138,12 +138,43 @@ BEGIN
 END;
 $$;
 
+
+CREATE OR REPLACE FUNCTION axiom_renew_lease(
+    p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
+    p_worker_id TEXT, p_fencing_token BIGINT, p_ttl_ms BIGINT
+) RETURNS TABLE (fencing_token BIGINT, expires_at TIMESTAMPTZ)
+LANGUAGE plpgsql
+AS $
+BEGIN
+    IF p_ttl_ms <= 0 THEN RAISE EXCEPTION 'invalid lease ttl'; END IF;
+
+    RETURN QUERY
+    UPDATE axiom_worker_leases AS lease
+       SET expires_at = LEAST(
+           clock_timestamp() + (p_ttl_ms * interval '1 millisecond'),
+           COALESCE(job.expires_at, 'infinity'::timestamptz)
+       )
+      FROM axiom_jobs AS job
+     WHERE lease.job_id = p_job_id
+       AND job.job_id = lease.job_id
+       AND lease.attempt_id = p_attempt_id
+       AND lease.lease_id = p_lease_id
+       AND lease.worker_id = p_worker_id
+       AND lease.fencing_token = p_fencing_token
+       AND lease.expires_at > clock_timestamp()
+       AND (job.expires_at IS NULL OR job.expires_at > clock_timestamp())
+    RETURNING lease.fencing_token, lease.expires_at;
+
+    IF NOT FOUND THEN RAISE EXCEPTION 'lease lost or job expired'; END IF;
+END;
+$;
+
 CREATE OR REPLACE FUNCTION axiom_validate_lease(
     p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
     p_worker_id TEXT, p_fencing_token BIGINT
 ) RETURNS BOOLEAN
-LANGUAGE sql STABLE
-AS $$
+LANGUAGE sql VOLATILE
+AS $
     SELECT EXISTS (
         SELECT 1 FROM axiom_worker_leases
          WHERE job_id = p_job_id
@@ -347,6 +378,7 @@ REVOKE ALL ON FUNCTION axiom_append_event(
     TIMESTAMPTZ, TEXT
 ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_renew_lease(UUID, UUID, UUID, TEXT, BIGINT, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_release_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
 
