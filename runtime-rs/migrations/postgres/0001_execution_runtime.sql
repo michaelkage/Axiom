@@ -275,8 +275,9 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 LANGUAGE sql
 AS $$
-    WITH removed AS (
-        DELETE FROM axiom_worker_leases
+    WITH expired AS (
+        UPDATE axiom_worker_leases
+           SET expires_at = LEAST(expires_at, clock_timestamp())
          WHERE job_id = p_job_id
            AND attempt_id = p_attempt_id
            AND lease_id = p_lease_id
@@ -284,7 +285,7 @@ AS $$
            AND fencing_token = p_fencing_token
         RETURNING 1
     )
-    SELECT EXISTS (SELECT 1 FROM removed);
+    SELECT EXISTS (SELECT 1 FROM expired);
 $$;
 
 
