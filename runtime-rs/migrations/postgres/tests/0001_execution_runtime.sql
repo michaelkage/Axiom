@@ -19,7 +19,7 @@ DECLARE
 BEGIN
     SELECT * INTO v_submit_result FROM axiom_submit_job(
         v_submit_job, 'migration-test', 'submit-idempotency', '{"schema_version":1}'::jsonb,
-        repeat('c', 64)::char(64), clock_timestamp() + interval '1 hour',
+        repeat('c', 64)::char(64), TIMESTAMPTZ '2099-01-01 00:00:00+00',
         '20000000-0000-4000-8000-000000000010',
         '{"event":"JOB_RECEIVED"}'::jsonb, convert_to('{"event":"JOB_RECEIVED"}', 'UTF8'),
         repeat('d', 64)::char(64), repeat('e', 64)::char(64), decode('010203', 'hex'),
@@ -32,7 +32,7 @@ BEGIN
     SELECT * INTO v_submit_result FROM axiom_submit_job(
         '10000000-0000-4000-8000-000000000004', 'migration-test', 'submit-idempotency',
         '{"schema_version":1}'::jsonb, repeat('c', 64)::char(64),
-        clock_timestamp() + interval '1 hour',
+        TIMESTAMPTZ '2099-01-01 00:00:00+00',
         '20000000-0000-4000-8000-000000000011',
         '{"event":"JOB_RECEIVED"}'::jsonb, convert_to('{"event":"JOB_RECEIVED"}', 'UTF8'),
         repeat('d', 64)::char(64), repeat('e', 64)::char(64), decode('010203', 'hex'),
