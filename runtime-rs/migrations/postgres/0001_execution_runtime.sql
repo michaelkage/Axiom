@@ -94,6 +94,7 @@ CREATE OR REPLACE FUNCTION axiom_submit_job(
     p_idempotency_key TEXT,
     p_contract_json JSONB,
     p_contract_hash CHAR(64),
+    p_expires_at TIMESTAMPTZ,
     p_event_id UUID,
     p_event_payload JSONB,
     p_event_payload_bytes BYTEA,
@@ -115,14 +116,15 @@ BEGIN
     IF p_job_id IS NULL OR p_event_id IS NULL
        OR p_tenant_id IS NULL OR length(p_tenant_id) = 0
        OR p_idempotency_key IS NULL OR length(p_idempotency_key) = 0
-       OR p_contract_hash IS NULL OR length(p_contract_hash) <> 64 THEN
+       OR p_contract_hash IS NULL OR length(p_contract_hash) <> 64
+       OR (p_expires_at IS NOT NULL AND p_expires_at <= clock_timestamp()) THEN
         RAISE EXCEPTION 'invalid job submission envelope';
     END IF;
 
     INSERT INTO axiom_jobs (
-        job_id, tenant_id, idempotency_key, contract_json, contract_hash, state
+        job_id, tenant_id, idempotency_key, contract_json, contract_hash, state, expires_at
     ) VALUES (
-        p_job_id, p_tenant_id, p_idempotency_key, p_contract_json, p_contract_hash, 'RECEIVED'
+        p_job_id, p_tenant_id, p_idempotency_key, p_contract_json, p_contract_hash, 'RECEIVED', p_expires_at
     )
     ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
     RETURNING axiom_jobs.job_id INTO v_job_id;
@@ -456,7 +458,7 @@ REVOKE ALL ON FUNCTION axiom_append_event(
     UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT,
     TIMESTAMPTZ, TEXT
 ) FROM PUBLIC;
-REVOKE ALL ON FUNCTION axiom_submit_job(UUID, TEXT, TEXT, JSONB, CHAR, UUID, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT, TIMESTAMPTZ) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_submit_job(UUID, TEXT, TEXT, JSONB, CHAR, TIMESTAMPTZ, UUID, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT, TIMESTAMPTZ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_renew_lease(UUID, UUID, UUID, TEXT, BIGINT, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
