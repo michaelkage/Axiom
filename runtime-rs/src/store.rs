@@ -245,7 +245,7 @@ impl JobStore {
 
     /// Releases only the exact lease supplied. A stale worker cannot release
     /// a newer worker's lease because all ownership fields participate in the predicate.
-    pub fn release_lease(&self, lease: &Lease, now_ms: i64) -> RuntimeResult<()> {
+    pub fn release_lease(&self, lease: &Lease, _now_ms: i64) -> RuntimeResult<()> {
         let connection = self.connection.lock()
             .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
         let changed = connection.execute(
