@@ -8,7 +8,7 @@ Models and plugins are untrusted planners/executors. They cannot modify contract
 
 ## Implemented kernel foundation
 
-The implementation lives in `runtime-rs/` and currently provides versioned job contracts, schema-v1 deterministic digests, lifecycle transition validation, SQLite WAL persistence, idempotent submission, signed HMAC event chains, worker lease fencing, trigger/resource admission, content-addressed artifact manifests, deterministic verifier interfaces, signed output-bound verification proofs, and commit authorization checks.
+The implementation lives in `runtime-rs/` and currently provides versioned job contracts, schema-v1 deterministic digests, lifecycle transition validation, SQLite WAL persistence, idempotent submission, signed HMAC event chains, worker lease fencing, trigger/resource admission, content-addressed artifact manifests, deterministic verifier interfaces, signed output-bound verification proofs, and commit authorization checks. The verification proof binds the contract's commit mode; human approval is a separate expiring signature bound to the exact job, attempt, contract, output digest and target base revision.
 
 ## Authority and consistency
 
