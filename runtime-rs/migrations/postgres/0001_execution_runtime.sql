@@ -87,6 +87,74 @@ CREATE TABLE IF NOT EXISTS axiom_inbox (
 );
 
 -- Lease acquisition is serialized against the job row and uses the database clock.
+
+CREATE OR REPLACE FUNCTION axiom_submit_job(
+    p_job_id UUID,
+    p_tenant_id TEXT,
+    p_idempotency_key TEXT,
+    p_contract_json JSONB,
+    p_contract_hash CHAR(64),
+    p_event_id UUID,
+    p_event_payload JSONB,
+    p_event_payload_bytes BYTEA,
+    p_event_payload_digest CHAR(64),
+    p_event_hash CHAR(64),
+    p_event_signature BYTEA,
+    p_key_id TEXT,
+    p_occurred_at TIMESTAMPTZ
+) RETURNS TABLE (job_id UUID, sequence BIGINT, created BOOLEAN)
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+LANGUAGE plpgsql
+AS $
+DECLARE
+    v_job_id UUID;
+    v_sequence BIGINT;
+    v_created BOOLEAN := FALSE;
+BEGIN
+    IF p_job_id IS NULL OR p_event_id IS NULL
+       OR p_tenant_id IS NULL OR length(p_tenant_id) = 0
+       OR p_idempotency_key IS NULL OR length(p_idempotency_key) = 0
+       OR p_contract_hash IS NULL OR length(p_contract_hash) <> 64 THEN
+        RAISE EXCEPTION 'invalid job submission envelope';
+    END IF;
+
+    INSERT INTO axiom_jobs (
+        job_id, tenant_id, idempotency_key, contract_json, contract_hash, state
+    ) VALUES (
+        p_job_id, p_tenant_id, p_idempotency_key, p_contract_json, p_contract_hash, 'RECEIVED'
+    )
+    ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+    RETURNING axiom_jobs.job_id INTO v_job_id;
+
+    IF v_job_id IS NULL THEN
+        SELECT existing.job_id, existing.sequence
+          INTO v_job_id, v_sequence
+          FROM axiom_jobs AS existing
+         WHERE existing.tenant_id = p_tenant_id
+           AND existing.idempotency_key = p_idempotency_key
+         FOR UPDATE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'idempotency record disappeared'; END IF;
+        IF (SELECT contract_hash FROM axiom_jobs WHERE axiom_jobs.job_id = v_job_id)
+           IS DISTINCT FROM p_contract_hash THEN
+            RAISE EXCEPTION 'idempotency key conflicts with a different contract';
+        END IF;
+        RETURN QUERY SELECT v_job_id, v_sequence, FALSE;
+        RETURN;
+    END IF;
+
+    v_created := TRUE;
+    v_sequence := axiom_append_event(
+        v_job_id, p_event_id, 'JOB_RECEIVED', 'runtime', NULL,
+        p_contract_hash, NULL, p_event_payload, p_event_payload_bytes,
+        p_event_payload_digest, p_event_hash, p_event_signature, p_key_id,
+        p_occurred_at, NULL
+    );
+
+    RETURN QUERY SELECT v_job_id, v_sequence, v_created;
+END;
+$;
+
 CREATE OR REPLACE FUNCTION axiom_acquire_lease(
     p_job_id UUID,
     p_attempt_id UUID,
@@ -388,6 +456,7 @@ REVOKE ALL ON FUNCTION axiom_append_event(
     UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT,
     TIMESTAMPTZ, TEXT
 ) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_submit_job(UUID, TEXT, TEXT, JSONB, CHAR, UUID, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT, TIMESTAMPTZ) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_renew_lease(UUID, UUID, UUID, TEXT, BIGINT, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
@@ -409,6 +478,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO axiom_runtime;
 GRANT SELECT ON axiom_jobs, axiom_job_events, axiom_worker_leases,
     axiom_artifacts, axiom_ledger_checkpoints TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_submit_job(UUID, TEXT, TEXT, JSONB, CHAR, UUID, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT, TIMESTAMPTZ) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_renew_lease(UUID, UUID, UUID, TEXT, BIGINT, BIGINT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) TO axiom_runtime;
