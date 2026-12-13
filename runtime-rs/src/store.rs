@@ -245,15 +245,15 @@ impl JobStore {
 
     /// Releases only the exact lease supplied. A stale worker cannot release
     /// a newer worker's lease because all ownership fields participate in the predicate.
-    pub fn release_lease(&self, lease: &Lease, _now_ms: i64) -> RuntimeResult<()> {
+    pub fn release_lease(&self, lease: &Lease, now_ms: i64) -> RuntimeResult<()> {
         let connection = self.connection.lock()
             .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
         let changed = connection.execute(
-            "DELETE FROM leases
+            "UPDATE leases SET expires_at_ms=MIN(expires_at_ms, ?6)
              WHERE job_id=?1 AND attempt_id=?2 AND lease_id=?3 AND worker_id=?4
                AND fencing_token=?5",
             params![lease.job_id.to_string(), lease.attempt_id.to_string(),
-                lease.lease_id.to_string(), lease.worker_id, lease.fencing_token],
+                lease.lease_id.to_string(), lease.worker_id, lease.fencing_token, now_ms],
         )?;
         if changed == 1 { Ok(()) } else { Err(RuntimeError::LeaseLost) }
     }
@@ -410,6 +410,22 @@ mod tests {
         assert!(matches!(store.validate_lease(&lease, 110), Err(RuntimeError::LeaseLost)));
         assert!(matches!(store.renew_lease(&lease, 110, 10), Err(RuntimeError::LeaseLost)));
         store.release_lease(&lease, 110).unwrap();
+    }
+
+    #[test]
+    fn voluntary_release_preserves_monotonic_fencing_counter() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let job = contract();
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
+        store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        let first = store.acquire_lease(job.job_id, "worker-a", 104, 1_000).unwrap().unwrap();
+        store.release_lease(&first, 105).unwrap();
+        assert!(matches!(store.validate_lease(&first, 105), Err(RuntimeError::LeaseLost)));
+        let second = store.acquire_lease(job.job_id, "worker-b", 106, 1_000).unwrap().unwrap();
+        assert!(second.fencing_token > first.fencing_token);
+        store.validate_lease(&second, 107).unwrap();
     }
 
     #[test]
