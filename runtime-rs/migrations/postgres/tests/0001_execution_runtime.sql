@@ -18,10 +18,10 @@ DECLARE
     v_job_expiry TIMESTAMPTZ;
     v_submit_granted BOOLEAN;
 BEGIN
-    SELECT has_function_privilege('axiom_runtime', procedure.oid, 'EXECUTE')
+    SELECT has_function_privilege('axiom_runtime', p.oid, 'EXECUTE')
       INTO v_submit_granted
-      FROM pg_proc AS procedure
-      JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace
+      FROM pg_proc AS p
+      JOIN pg_namespace AS n ON n.oid = procedure.pronamespace
      WHERE namespace.nspname = 'public'
        AND procedure.proname = 'axiom_submit_job';
     IF NOT COALESCE(v_submit_granted, FALSE) THEN
