@@ -1,9 +1,9 @@
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 use uuid::Uuid;
 
-use crate::{error::{RuntimeError, RuntimeResult}};
+use crate::error::{RuntimeError, RuntimeResult};
 
 /// Durable, process-independent one-time consumption of human approvals.
 /// Records are deliberately retained after expiry: deleting them would permit
