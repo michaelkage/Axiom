@@ -168,7 +168,6 @@ AS $$
            AND lease_id = p_lease_id
            AND worker_id = p_worker_id
            AND fencing_token = p_fencing_token
-           AND expires_at > clock_timestamp()
         RETURNING 1
     )
     SELECT EXISTS (SELECT 1 FROM removed);
