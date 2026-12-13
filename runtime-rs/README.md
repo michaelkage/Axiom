@@ -15,7 +15,7 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 - Deterministic verifier interfaces and output-bound verification proof signing.
 - Commit authorization bound to the signed verification policy, contract, output artifact and base revision; human approval requires a separate signed, expiring, job/attempt/output/base-scoped approval proof.
 - A sandbox adapter contract that requires implementations to report enforced controls.
-- PostgreSQL 15+ distributed-coordination migration with database-clock lease acquisition/renewal/validation/release, fencing and job-deadline enforcement, atomic event append/state/outbox transactions, transactional inbox/outbox tables and append-only event enforcement.
+- PostgreSQL 15+ distributed-coordination migration with atomic idempotent job submission, database-clock lease acquisition/renewal/validation/release, fencing and job-deadline enforcement, atomic event append/state/outbox transactions, a non-login least-privilege runtime role, transactional inbox/outbox tables and append-only event enforcement.
 - Signed ledger checkpoint format and compare-and-set external-anchor interface.
 
 ## Build and test
