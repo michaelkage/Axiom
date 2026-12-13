@@ -3,6 +3,7 @@
 //! The domain layer owns job contracts and lifecycle invariants. Infrastructure
 //! adapters are explicit traits; the core never assumes an unavailable OS control.
 
+pub mod approval;
 pub mod artifacts;
 pub mod commit;
 pub mod checkpoint;
