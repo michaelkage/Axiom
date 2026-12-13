@@ -107,7 +107,7 @@ CREATE OR REPLACE FUNCTION axiom_submit_job(
 SECURITY DEFINER
 SET search_path = pg_catalog, public
 LANGUAGE plpgsql
-AS $
+AS $$
 DECLARE
     v_job_id UUID;
     v_sequence BIGINT;
@@ -155,7 +155,7 @@ BEGIN
 
     RETURN QUERY SELECT v_job_id, v_sequence, v_created;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION axiom_acquire_lease(
     p_job_id UUID,
@@ -209,7 +209,7 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION 'job already has an active lease'; END IF;
     UPDATE axiom_jobs SET current_attempt_id = p_attempt_id WHERE job_id = p_job_id;
 END;
-$;
+$$;
 
 
 CREATE OR REPLACE FUNCTION axiom_renew_lease(
@@ -242,7 +242,7 @@ BEGIN
 
     IF NOT FOUND THEN RAISE EXCEPTION 'lease lost or job expired'; END IF;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION axiom_validate_lease(
     p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
@@ -480,7 +480,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO axiom_runtime;
 GRANT SELECT ON axiom_jobs, axiom_job_events, axiom_worker_leases,
     axiom_artifacts, axiom_ledger_checkpoints TO axiom_runtime;
-GRANT EXECUTE ON FUNCTION axiom_submit_job(UUID, TEXT, TEXT, JSONB, CHAR, UUID, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT, TIMESTAMPTZ) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_submit_job(UUID, TEXT, TEXT, JSONB, CHAR, TIMESTAMPTZ, UUID, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT, TIMESTAMPTZ) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_renew_lease(UUID, UUID, UUID, TEXT, BIGINT, BIGINT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) TO axiom_runtime;
