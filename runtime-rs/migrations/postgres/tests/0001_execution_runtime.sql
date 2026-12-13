@@ -16,7 +16,23 @@ DECLARE
     v_submit_result RECORD;
     v_submit_job UUID := '10000000-0000-4000-8000-000000000003';
     v_job_expiry TIMESTAMPTZ;
+    v_submit_granted BOOLEAN;
 BEGIN
+    SELECT has_function_privilege('axiom_runtime', procedure.oid, 'EXECUTE')
+      INTO v_submit_granted
+      FROM pg_proc AS procedure
+      JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace
+     WHERE namespace.nspname = 'public'
+       AND procedure.proname = 'axiom_submit_job';
+    IF NOT COALESCE(v_submit_granted, FALSE) THEN
+        RAISE EXCEPTION 'runtime role cannot execute controlled submission function';
+    END IF;
+    IF has_table_privilege('axiom_runtime', 'public.axiom_jobs', 'INSERT')
+       OR has_table_privilege('axiom_runtime', 'public.axiom_job_events', 'UPDATE')
+       OR has_table_privilege('axiom_runtime', 'public.axiom_job_events', 'DELETE') THEN
+        RAISE EXCEPTION 'runtime role has unsafe direct table privileges';
+    END IF;
+
     SELECT * INTO v_submit_result FROM axiom_submit_job(
         v_submit_job, 'migration-test', 'submit-idempotency', '{"schema_version":1}'::jsonb,
         repeat('c', 64)::char(64), TIMESTAMPTZ '2099-01-01 00:00:00+00',
