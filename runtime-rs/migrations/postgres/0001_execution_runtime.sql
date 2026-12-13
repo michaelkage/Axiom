@@ -111,6 +111,8 @@ AS $$
 DECLARE
     v_job_id UUID;
     v_sequence BIGINT;
+    v_existing_contract JSONB;
+    v_existing_expiry TIMESTAMPTZ;
     v_created BOOLEAN := FALSE;
 BEGIN
     IF p_job_id IS NULL OR p_event_id IS NULL
@@ -130,15 +132,17 @@ BEGIN
     RETURNING axiom_jobs.job_id INTO v_job_id;
 
     IF v_job_id IS NULL THEN
-        SELECT existing.job_id, existing.sequence
-          INTO v_job_id, v_sequence
+        SELECT existing.job_id, existing.sequence, existing.contract_json, existing.expires_at
+          INTO v_job_id, v_sequence, v_existing_contract, v_existing_expiry
           FROM axiom_jobs AS existing
          WHERE existing.tenant_id = p_tenant_id
            AND existing.idempotency_key = p_idempotency_key
          FOR UPDATE;
         IF NOT FOUND THEN RAISE EXCEPTION 'idempotency record disappeared'; END IF;
         IF (SELECT contract_hash FROM axiom_jobs WHERE axiom_jobs.job_id = v_job_id)
-           IS DISTINCT FROM p_contract_hash THEN
+               IS DISTINCT FROM p_contract_hash
+           OR v_existing_contract IS DISTINCT FROM p_contract_json
+           OR v_existing_expiry IS DISTINCT FROM p_expires_at THEN
             RAISE EXCEPTION 'idempotency key conflicts with a different contract';
         END IF;
         RETURN QUERY SELECT v_job_id, v_sequence, FALSE;
