@@ -94,6 +94,8 @@ CREATE OR REPLACE FUNCTION axiom_acquire_lease(
     p_worker_id TEXT,
     p_ttl_ms BIGINT
 ) RETURNS TABLE (fencing_token BIGINT, expires_at TIMESTAMPTZ)
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 LANGUAGE plpgsql
 AS $$
 DECLARE
@@ -144,6 +146,8 @@ CREATE OR REPLACE FUNCTION axiom_renew_lease(
     p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
     p_worker_id TEXT, p_fencing_token BIGINT, p_ttl_ms BIGINT
 ) RETURNS TABLE (fencing_token BIGINT, expires_at TIMESTAMPTZ)
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 LANGUAGE plpgsql
 AS $$
 BEGIN
@@ -174,6 +178,8 @@ CREATE OR REPLACE FUNCTION axiom_validate_lease(
     p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
     p_worker_id TEXT, p_fencing_token BIGINT
 ) RETURNS BOOLEAN
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 LANGUAGE sql VOLATILE
 AS $$
     SELECT EXISTS (
@@ -191,6 +197,8 @@ CREATE OR REPLACE FUNCTION axiom_release_lease(
     p_job_id UUID, p_attempt_id UUID, p_lease_id UUID,
     p_worker_id TEXT, p_fencing_token BIGINT
 ) RETURNS BOOLEAN
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 LANGUAGE sql
 AS $$
     WITH removed AS (
@@ -227,6 +235,8 @@ CREATE OR REPLACE FUNCTION axiom_append_event(
     p_occurred_at TIMESTAMPTZ,
     p_new_state TEXT DEFAULT NULL
 ) RETURNS BIGINT
+SECURITY DEFINER
+SET search_path = pg_catalog, public
 LANGUAGE plpgsql
 AS $$
 DECLARE
@@ -383,5 +393,29 @@ REVOKE ALL ON FUNCTION axiom_renew_lease(UUID, UUID, UUID, TEXT, BIGINT, BIGINT)
 REVOKE ALL ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_release_lease(UUID, UUID, UUID, TEXT, BIGINT) FROM PUBLIC;
 
+
+
+-- Dedicated non-login capability role. Administrators should grant this role
+-- to the application's login role; do not run the application as the owner.
+DO $role$
+BEGIN
+    CREATE ROLE axiom_runtime NOLOGIN;
+EXCEPTION WHEN duplicate_object THEN
+    NULL;
+END;
+$role$;
+
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO axiom_runtime;
+GRANT SELECT ON axiom_jobs, axiom_job_events, axiom_worker_leases,
+    axiom_artifacts, axiom_ledger_checkpoints TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_acquire_lease(UUID, UUID, UUID, TEXT, BIGINT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_renew_lease(UUID, UUID, UUID, TEXT, BIGINT, BIGINT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_validate_lease(UUID, UUID, UUID, TEXT, BIGINT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_release_lease(UUID, UUID, UUID, TEXT, BIGINT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_append_event(
+    UUID, UUID, TEXT, TEXT, UUID, CHAR, CHAR, JSONB, BYTEA, CHAR, CHAR, BYTEA, TEXT,
+    TIMESTAMPTZ, TEXT
+) TO axiom_runtime;
 
 COMMIT;
