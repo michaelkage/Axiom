@@ -13,8 +13,35 @@ DECLARE
     v_attempt UUID := '30000000-0000-4000-8000-000000000001';
     v_lease UUID := '40000000-0000-4000-8000-000000000001';
     v_lease_result RECORD;
+    v_submit_result RECORD;
+    v_submit_job UUID := '10000000-0000-4000-8000-000000000003';
     v_job_expiry TIMESTAMPTZ;
 BEGIN
+    SELECT * INTO v_submit_result FROM axiom_submit_job(
+        v_submit_job, 'migration-test', 'submit-idempotency', '{"schema_version":1}'::jsonb,
+        repeat('c', 64)::char(64), clock_timestamp() + interval '1 hour',
+        '20000000-0000-4000-8000-000000000010',
+        '{"event":"JOB_RECEIVED"}'::jsonb, convert_to('{"event":"JOB_RECEIVED"}', 'UTF8'),
+        repeat('d', 64)::char(64), repeat('e', 64)::char(64), decode('010203', 'hex'),
+        'test-key', clock_timestamp()
+    );
+    IF NOT v_submit_result.created OR v_submit_result.sequence <> 1 THEN
+        RAISE EXCEPTION 'first idempotent submission was not created atomically';
+    END IF;
+
+    SELECT * INTO v_submit_result FROM axiom_submit_job(
+        '10000000-0000-4000-8000-000000000004', 'migration-test', 'submit-idempotency',
+        '{"schema_version":1}'::jsonb, repeat('c', 64)::char(64),
+        clock_timestamp() + interval '1 hour',
+        '20000000-0000-4000-8000-000000000011',
+        '{"event":"JOB_RECEIVED"}'::jsonb, convert_to('{"event":"JOB_RECEIVED"}', 'UTF8'),
+        repeat('d', 64)::char(64), repeat('e', 64)::char(64), decode('010203', 'hex'),
+        'test-key', clock_timestamp()
+    );
+    IF v_submit_result.created OR v_submit_result.job_id <> v_submit_job OR v_submit_result.sequence <> 1 THEN
+        RAISE EXCEPTION 'idempotent retry did not return the original job';
+    END IF;
+
     INSERT INTO axiom_jobs (
         job_id, tenant_id, idempotency_key, contract_json, contract_hash, state
     ) VALUES (
