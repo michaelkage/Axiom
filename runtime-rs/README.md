@@ -9,13 +9,13 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 - SQLite WAL persistence, full synchronous durability and transactional event sequencing.
 - Idempotent submission and conflict detection for reused idempotency keys.
 - HMAC-SHA-256 signed append-only per-job event chains with retained payload bytes, payload-digest verification, sequence completeness checks and job-identity validation.
-- Worker leases with expiry, monotonically increasing fencing tokens, exact owner/attempt validation, safe renewal and compare-and-delete release.
+- Worker leases with expiry bounded by the job deadline, monotonically increasing fencing tokens, exact owner/attempt validation, safe renewal and compare-and-delete release in SQLite and PostgreSQL.
 - Trigger/resource admission decisions.
 - Content-addressed artifact manifests and integrity verification.
 - Deterministic verifier interfaces and output-bound verification proof signing.
 - Commit authorization bound to the signed verification policy, contract, output artifact and base revision; human approval requires a separate signed, expiring, job/attempt/output/base-scoped approval proof.
 - A sandbox adapter contract that requires implementations to report enforced controls.
-- PostgreSQL 15+ distributed-coordination migration with database-clock lease acquisition, fencing validation, atomic event append/state/outbox transactions, transactional inbox/outbox tables and append-only event enforcement.
+- PostgreSQL 15+ distributed-coordination migration with database-clock lease acquisition/renewal/validation/release, fencing and job-deadline enforcement, atomic event append/state/outbox transactions, transactional inbox/outbox tables and append-only event enforcement.
 - Signed ledger checkpoint format and compare-and-set external-anchor interface.
 
 ## Build and test
