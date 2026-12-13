@@ -480,6 +480,23 @@ EXCEPTION WHEN duplicate_object THEN
 END;
 $role$;
 
+
+DO $role_check$
+DECLARE
+    v_can_login BOOLEAN;
+    v_is_superuser BOOLEAN;
+    v_can_create_role BOOLEAN;
+    v_can_create_db BOOLEAN;
+BEGIN
+    SELECT rolcanlogin, rolsuper, rolcreaterole, rolcreatedb
+      INTO v_can_login, v_is_superuser, v_can_create_role, v_can_create_db
+      FROM pg_roles WHERE rolname = 'axiom_runtime';
+    IF v_can_login OR v_is_superuser OR v_can_create_role OR v_can_create_db THEN
+        RAISE EXCEPTION 'axiom_runtime must remain a non-login, non-privileged group role';
+    END IF;
+END;
+$role_check$;
+
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO axiom_runtime;
 GRANT SELECT ON axiom_jobs, axiom_job_events, axiom_worker_leases,
