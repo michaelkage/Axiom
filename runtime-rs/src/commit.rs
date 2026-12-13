@@ -386,12 +386,14 @@ mod tests {
         assert_eq!(receipt.previous_revision, "rev-1");
         assert_eq!(target.current_revision().unwrap(), "promoted:sha256:output");
 
+        let replay_target = TestTarget(std::sync::Mutex::new("rev-1".into()));
         assert!(matches!(
             commit_verified_with_approval(
-                &target, &nonce_store, &proof, &verifier_key, Some(&approval_key), &request, 51,
+                &replay_target, &nonce_store, &proof, &verifier_key, Some(&approval_key), &request, 51,
             ),
-            Err(RuntimeError::Integrity(_))
+            Err(RuntimeError::InvalidProof)
         ));
+        assert_eq!(replay_target.current_revision().unwrap(), "rev-1");
     }
 
     #[test]
