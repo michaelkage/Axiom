@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     contract::CommitMode,
+    approval::ApprovalNonceStore,
     error::{RuntimeError, RuntimeResult},
     verifier::CriterionResult,
 };
@@ -215,6 +216,9 @@ pub fn commit_verified<T: CommitTarget>(
     request: &CommitRequest,
     committed_at_ms: i64,
 ) -> RuntimeResult<CommitReceipt> {
+    if request.mode == CommitMode::HumanApproval {
+        return Err(RuntimeError::InvalidProof);
+    }
     let current = target.current_revision()?;
     authorize_commit(
         proof,
@@ -224,6 +228,37 @@ pub fn commit_verified<T: CommitTarget>(
         &current,
         committed_at_ms,
     )?;
+    let resulting = target.promote(&current, &proof.output_digest)?;
+    Ok(CommitReceipt {
+        commit_id: Uuid::new_v4(),
+        job_id: proof.job_id,
+        attempt_id: proof.attempt_id,
+        output_digest: proof.output_digest.clone(),
+        previous_revision: current,
+        resulting_revision: resulting,
+        committed_at_ms,
+    })
+}
+
+
+/// Commits a verified artifact while atomically consuming its human approval.
+/// The nonce is burned before promotion; a failed promotion requires a fresh
+/// approval. This is intentional fail-safe behavior, not a retry token.
+pub fn commit_verified_with_approval<T: CommitTarget, N: ApprovalNonceStore>(
+    target: &T,
+    nonce_store: &N,
+    proof: &VerificationProof,
+    verifier_key: &[u8],
+    approval_key: Option<&[u8]>,
+    request: &CommitRequest,
+    committed_at_ms: i64,
+) -> RuntimeResult<CommitReceipt> {
+    let current = target.current_revision()?;
+    authorize_commit(proof, verifier_key, approval_key, request, &current, committed_at_ms)?;
+    if request.mode == CommitMode::HumanApproval {
+        let approval = request.approval.as_ref().ok_or(RuntimeError::InvalidProof)?;
+        nonce_store.consume(approval.approval_id, &approval.nonce, approval.expires_at_ms, committed_at_ms)?;
+    }
     let resulting = target.promote(&current, &proof.output_digest)?;
     Ok(CommitReceipt {
         commit_id: Uuid::new_v4(),
