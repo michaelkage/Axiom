@@ -403,6 +403,66 @@ mod tests {
         assert_eq!(replay_target.current_revision().unwrap(), "rev-1");
     }
 
+    struct FailingTarget;
+
+    impl CommitTarget for FailingTarget {
+        fn current_revision(&self) -> RuntimeResult<String> {
+            Ok("rev-1".into())
+        }
+
+        fn promote(&self, _expected_revision: &str, _artifact_digest: &str) -> RuntimeResult<String> {
+            Err(RuntimeError::Integrity("simulated promotion failure".into()))
+        }
+    }
+
+    #[test]
+    fn failed_promotion_burns_human_approval_and_cannot_be_replayed() {
+        let (proof, verifier_key) = verified_proof(CommitMode::HumanApproval);
+        let approval_key = [7_u8; 32];
+        let mut approval = ApprovalProof {
+            approval_id: Uuid::new_v4(),
+            approver_id: "reviewer".into(),
+            job_id: proof.job_id,
+            attempt_id: proof.attempt_id,
+            contract_hash: proof.contract_hash.clone(),
+            output_digest: proof.output_digest.clone(),
+            base_revision: proof.base_revision.clone(),
+            approved_at_ms: 20,
+            expires_at_ms: 100,
+            nonce: "burn-on-failure".into(),
+            signature: String::new(),
+        };
+        approval.sign(&approval_key).unwrap();
+        let request = CommitRequest {
+            mode: CommitMode::HumanApproval,
+            expected_contract_hash: proof.contract_hash.clone(),
+            expected_output_digest: proof.output_digest.clone(),
+            approval: Some(approval),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let nonce_store = crate::approval::SqliteApprovalNonceStore::open(
+            dir.path().join("approval-consumption.sqlite")
+        ).unwrap();
+
+        assert!(matches!(
+            commit_verified_with_approval(
+                &FailingTarget, &nonce_store, &proof, &verifier_key,
+                Some(&approval_key), &request, 50,
+            ),
+            Err(RuntimeError::Integrity(_))
+        ));
+
+        let retry_target = TestTarget(std::sync::Mutex::new("rev-1".into()));
+        assert!(matches!(
+            commit_verified_with_approval(
+                &retry_target, &nonce_store, &proof, &verifier_key,
+                Some(&approval_key), &request, 51,
+            ),
+            Err(RuntimeError::InvalidProof)
+        ));
+        assert_eq!(retry_target.current_revision().unwrap(), "rev-1");
+    }
+
     #[test]
     fn human_approval_is_signed_scoped_and_expires() {
         let (proof, verifier_key) = verified_proof(CommitMode::HumanApproval);
