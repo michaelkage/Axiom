@@ -99,5 +99,13 @@ mod tests {
         assert!(matches!(second.consume(Uuid::new_v4(), "nonce-b", 101, 101), Err(RuntimeError::InvalidProof)));
         assert!(matches!(second.consume(Uuid::new_v4(), &"x".repeat(MAX_APPROVAL_NONCE_BYTES + 1), 500, 101), Err(RuntimeError::InvalidProof)));
         second.consume(Uuid::new_v4(), "nonce-c", 500, 101).unwrap();
+
+        drop(first);
+        drop(second);
+        let after_restart = SqliteApprovalNonceStore::open(&path).unwrap();
+        assert!(matches!(
+            after_restart.consume(approval_id, "nonce-a", 500, 102),
+            Err(RuntimeError::InvalidProof)
+        ));
     }
 }
