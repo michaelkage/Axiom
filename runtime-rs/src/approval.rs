@@ -50,8 +50,8 @@ impl ApprovalNonceStore for SqliteApprovalNonceStore {
             .map_err(|_| RuntimeError::Integrity("approval nonce mutex poisoned".into()))?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO consumed_approvals(approval_id,nonce_digest,consumed_at_ms,expires_at_ms)
-             VALUES(?1,?2,?3,?4)",
+            "INSERT INTO consumed_approvals(approval_id,nonce_digest,consumed_at_ms,expires_at_ms)
+             VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
             params![approval_id.to_string(), digest, now_ms, expires_at_ms],
         )?;
         if inserted != 1 {
