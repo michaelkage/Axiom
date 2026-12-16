@@ -157,3 +157,50 @@ jobs:
           path: desktop/release/Axiom-Setup-*-x64.exe
           if-no-files-found: error
           retention-days: 7
+
+  rust-execution-runtime:
+    name: Rust runtime and PostgreSQL migration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: axiom
+          POSTGRES_PASSWORD: axiom-ci-password
+          POSTGRES_DB: axiom_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U axiom -d axiom_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://axiom:axiom-ci-password@localhost:5432/axiom_ci
+    defaults:
+      run:
+        working-directory: runtime-rs
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime-rs
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      - name: Apply PostgreSQL migration
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/0001_execution_runtime.sql
+      - name: Run PostgreSQL migration regression tests
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/tests/0001_execution_runtime.sql
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Rust tests
+        run: cargo test --all-targets
+      - name: Run Rust Clippy
+        run: cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious
