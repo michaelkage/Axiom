@@ -5,6 +5,8 @@ use uuid::Uuid;
 
 use crate::error::{RuntimeError, RuntimeResult};
 
+const MAX_APPROVAL_NONCE_BYTES: usize = 256;
+
 /// Durable, process-independent one-time consumption of human approvals.
 /// Records are deliberately retained after expiry: deleting them would permit
 /// an old signed approval to become replayable.
@@ -36,7 +38,11 @@ impl SqliteApprovalNonceStore {
 
 impl ApprovalNonceStore for SqliteApprovalNonceStore {
     fn consume(&self, approval_id: Uuid, nonce: &str, expires_at_ms: i64, now_ms: i64) -> RuntimeResult<()> {
-        if approval_id.is_nil() || nonce.trim().is_empty() || expires_at_ms <= now_ms {
+        if approval_id.is_nil()
+            || nonce.trim().is_empty()
+            || nonce.len() > MAX_APPROVAL_NONCE_BYTES
+            || expires_at_ms <= now_ms
+        {
             return Err(RuntimeError::InvalidProof);
         }
         let digest = hex::encode(Sha256::digest(nonce.as_bytes()));
@@ -71,6 +77,7 @@ mod tests {
         assert!(matches!(second.consume(approval_id, "nonce-a", 500, 101), Err(RuntimeError::InvalidProof)));
         assert!(matches!(second.consume(Uuid::new_v4(), "nonce-a", 500, 101), Err(RuntimeError::InvalidProof)));
         assert!(matches!(second.consume(Uuid::new_v4(), "nonce-b", 101, 101), Err(RuntimeError::InvalidProof)));
+        assert!(matches!(second.consume(Uuid::new_v4(), &"x".repeat(MAX_APPROVAL_NONCE_BYTES + 1), 500, 101), Err(RuntimeError::InvalidProof)));
         second.consume(Uuid::new_v4(), "nonce-c", 500, 101).unwrap();
     }
 }
