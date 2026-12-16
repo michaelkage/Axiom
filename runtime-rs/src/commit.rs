@@ -258,6 +258,28 @@ pub fn commit_verified_with_approval<T: CommitTarget, N: ApprovalNonceStore>(
     verifier_key: &[u8],
     approval_key: Option<&[u8]>,
     request: &CommitRequest,
+) -> RuntimeResult<CommitReceipt> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| RuntimeError::Integrity("system clock precedes Unix epoch".into()))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| RuntimeError::Integrity("system clock is outside supported range".into()))?;
+    commit_verified_with_approval_at(
+        target, nonce_store, proof, verifier_key, approval_key, request, now_ms,
+    )
+}
+
+/// Deterministic clock-injected implementation kept private so callers cannot
+/// backdate approval validation. Production callers must use the system-clock
+/// entry point above; tests exercise boundary timestamps through this helper.
+fn commit_verified_with_approval_at<T: CommitTarget, N: ApprovalNonceStore>(
+    target: &T,
+    nonce_store: &N,
+    proof: &VerificationProof,
+    verifier_key: &[u8],
+    approval_key: Option<&[u8]>,
+    request: &CommitRequest,
     committed_at_ms: i64,
 ) -> RuntimeResult<CommitReceipt> {
     let current = target.current_revision()?;
@@ -395,7 +417,7 @@ mod tests {
 
         let replay_target = TestTarget(std::sync::Mutex::new("rev-1".into()));
         assert!(matches!(
-            commit_verified_with_approval(
+            commit_verified_with_approval_at(
                 &replay_target, &nonce_store, &proof, &verifier_key, Some(&approval_key), &request, 51,
             ),
             Err(RuntimeError::InvalidProof)
@@ -445,7 +467,7 @@ mod tests {
         ).unwrap();
 
         assert!(matches!(
-            commit_verified_with_approval(
+            commit_verified_with_approval_at(
                 &FailingTarget, &nonce_store, &proof, &verifier_key,
                 Some(&approval_key), &request, 50,
             ),
@@ -454,7 +476,7 @@ mod tests {
 
         let retry_target = TestTarget(std::sync::Mutex::new("rev-1".into()));
         assert!(matches!(
-            commit_verified_with_approval(
+            commit_verified_with_approval_at(
                 &retry_target, &nonce_store, &proof, &verifier_key,
                 Some(&approval_key), &request, 51,
             ),
