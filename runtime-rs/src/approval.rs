@@ -72,6 +72,7 @@ mod tests {
         let path = dir.path().join("approvals.sqlite");
         let first = SqliteApprovalNonceStore::open(&path).unwrap();
         let second = SqliteApprovalNonceStore::open(&path).unwrap();
+        assert!(matches!(first.consume(Uuid::nil(), "nonce-nil", 500, 100), Err(RuntimeError::InvalidProof)));
         let approval_id = Uuid::new_v4();
         first.consume(approval_id, "nonce-a", 500, 100).unwrap();
         assert!(matches!(second.consume(approval_id, "nonce-a", 500, 101), Err(RuntimeError::InvalidProof)));
