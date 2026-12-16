@@ -91,6 +91,7 @@ impl ApprovalProof {
         if key.len() < 32
             || self.approver_id.trim().is_empty()
             || self.nonce.trim().is_empty()
+            || self.nonce.len() > 256
             || self.expires_at_ms <= self.approved_at_ms
         {
             return Err(RuntimeError::InvalidProof);
