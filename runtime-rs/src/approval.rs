@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 use uuid::Uuid;
@@ -20,7 +20,13 @@ pub struct SqliteApprovalNonceStore {
 
 impl SqliteApprovalNonceStore {
     pub fn open(path: impl AsRef<Path>) -> RuntimeResult<Self> {
-        let connection = Connection::open(path)?;
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -65,6 +71,19 @@ impl ApprovalNonceStore for SqliteApprovalNonceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_database_symlink_substitution() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.sqlite");
+        let link = dir.path().join("linked.sqlite");
+        std::fs::write(&target, b"not a database").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(SqliteApprovalNonceStore::open(&link).is_err());
+    }
 
     #[test]
     fn approval_id_and_nonce_are_each_single_use_across_connections() {
