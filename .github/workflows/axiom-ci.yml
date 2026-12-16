@@ -55,6 +55,14 @@ jobs:
       - name: Run unit tests
         run: pnpm exec vitest run
 
+      - name: Install PWA gateway test dependencies
+        working-directory: pwa
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Run PWA and gateway security tests
+        working-directory: pwa
+        run: npm test
+
       - name: Validate product site and release catalog
         run: pnpm run test:site
 
@@ -101,6 +109,47 @@ jobs:
         working-directory: desktop
         run: npm run dist
 
+      - name: Smoke-test installed desktop application on every pull request
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $installer = Get-ChildItem "desktop/release/Axiom-Setup-*-x64.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Installer was not produced." }
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList @("/S") -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Silent installer exited with code $($install.ExitCode)." }
+          $exe = Join-Path $env:LOCALAPPDATA "Programs/Axiom/Axiom.exe"
+          if (-not (Test-Path $exe)) {
+            $candidate = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Programs") -Filter "Axiom.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($candidate) { $exe = $candidate.FullName }
+          }
+          if (-not (Test-Path $exe)) { throw "Axiom.exe was not found after installation." }
+          $workspace = Join-Path $env:RUNNER_TEMP "axiom-install-smoke"
+          New-Item -ItemType Directory -Force -Path $workspace | Out-Null
+          $app = Start-Process -FilePath $exe -ArgumentList @("--axiom-workspace=$workspace", "--disable-gpu") -PassThru
+          $runtimeLogCandidates = @((Join-Path $env:APPDATA "Axiom/logs/runtime.log"), (Join-Path $env:APPDATA "axiom-desktop/logs/runtime.log"))
+          $deadline = (Get-Date).AddSeconds(60)
+          $log = ""
+          $runtimeReady = $false
+          $rendererReady = $false
+          $uiMounted = $false
+          do {
+            $app.Refresh()
+            if ($app.HasExited) { throw "Installed Axiom exited during startup. $log" }
+            $foundLog = $runtimeLogCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($foundLog) {
+              $log = Get-Content $foundLog -Tail 120 | Out-String
+              if ($log -match "Runtime executable lookup failed|Runtime process error|Runtime startup failed|could not start its local AI runtime") { throw "Installed Axiom reported a runtime startup failure. $log" }
+              $runtimeReady = $log -match "Runtime ready at http://127\.0\.0\.1:"
+              $rendererReady = $log -match "Axiom renderer loaded\."
+              $uiMounted = $log -match "Axiom UI mounted\."
+              if ($runtimeReady -and $rendererReady -and $uiMounted) { break }
+            }
+            Start-Sleep -Seconds 2
+          } while ((Get-Date) -lt $deadline)
+          if (-not $runtimeReady -or -not $rendererReady -or -not $uiMounted) { throw "Installed Axiom did not complete runtime, renderer, and UI startup within 60 seconds. $log" }
+          try { & taskkill.exe /pid $app.Id /t /f | Out-Null } catch {}
+          $app.WaitForExit(10000) | Out-Null
+
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
@@ -108,3 +157,50 @@ jobs:
           path: desktop/release/Axiom-Setup-*-x64.exe
           if-no-files-found: error
           retention-days: 7
+
+  rust-execution-runtime:
+    name: Rust runtime and PostgreSQL migration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: axiom
+          POSTGRES_PASSWORD: axiom-ci-password
+          POSTGRES_DB: axiom_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U axiom -d axiom_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://axiom:axiom-ci-password@localhost:5432/axiom_ci
+    defaults:
+      run:
+        working-directory: runtime-rs
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime-rs
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      - name: Apply PostgreSQL migration
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/0001_execution_runtime.sql
+      - name: Run PostgreSQL migration regression tests
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/tests/0001_execution_runtime.sql
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Rust tests
+        run: cargo test --all-targets
+      - name: Run Rust Clippy
+        run: cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious
