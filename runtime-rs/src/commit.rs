@@ -87,15 +87,24 @@ pub struct ApprovalProof {
 }
 
 impl ApprovalProof {
-    pub fn sign(&mut self, key: &[u8]) -> RuntimeResult<()> {
-        if key.len() < 32
+    fn validate(&self) -> RuntimeResult<()> {
+        if self.approval_id.is_nil()
             || self.approver_id.trim().is_empty()
+            || self.approver_id.len() > 256
             || self.nonce.trim().is_empty()
             || self.nonce.len() > 256
             || self.expires_at_ms <= self.approved_at_ms
         {
             return Err(RuntimeError::InvalidProof);
         }
+        Ok(())
+    }
+
+    pub fn sign(&mut self, key: &[u8]) -> RuntimeResult<()> {
+        if key.len() < 32 {
+            return Err(RuntimeError::InvalidProof);
+        }
+        self.validate()?;
         self.signature.clear();
         let body = self.signing_bytes()?;
         let mut mac = HmacSha256::new_from_slice(key).map_err(|_| RuntimeError::Crypto)?;
@@ -105,13 +114,10 @@ impl ApprovalProof {
     }
 
     pub fn verify(&self, key: &[u8]) -> RuntimeResult<()> {
-        if key.len() < 32
-            || self.approver_id.trim().is_empty()
-            || self.nonce.trim().is_empty()
-            || self.expires_at_ms <= self.approved_at_ms
-        {
+        if key.len() < 32 {
             return Err(RuntimeError::InvalidProof);
         }
+        self.validate()?;
         let body = self.signing_bytes()?;
         let signature = hex::decode(&self.signature).map_err(|_| RuntimeError::InvalidProof)?;
         let mut mac = HmacSha256::new_from_slice(key).map_err(|_| RuntimeError::Crypto)?;
@@ -439,6 +445,18 @@ mod tests {
             100,
         )
         .is_err());
+
+        let mut oversized = approval.clone();
+        oversized.nonce = "n".repeat(257);
+        assert!(oversized.verify(&approval_key).is_err());
+
+        let mut missing_id = approval.clone();
+        missing_id.approval_id = Uuid::nil();
+        assert!(missing_id.verify(&approval_key).is_err());
+
+        let mut oversized_approver = approval.clone();
+        oversized_approver.approver_id = "a".repeat(257);
+        assert!(oversized_approver.verify(&approval_key).is_err());
 
         let mut altered = approval;
         altered.output_digest = "different-output".into();
