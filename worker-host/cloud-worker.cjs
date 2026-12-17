@@ -270,7 +270,10 @@ function createCloudWorker(options = {}) {
         provisioning: false,
         workspace_uri: workspaceUri,
       });
-      await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
+      if (!Array.isArray(claim.contract.isolation?.network?.allowlist) || !claim.contract.isolation.network.allowlist.includes(gateway.hostname.toLowerCase())) {
+        throw new Error("OmniRoute host is not present in the job network allowlist.");
+      }
+\n      await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
         base_commit: baseCommit,
         repository_host: new URL(task.repositoryUrl).hostname,
         branch: task.branch,
@@ -287,9 +290,6 @@ function createCloudWorker(options = {}) {
       }, workspace.workspacePath, onLog, controller.signal);
       if (controller.signal.aborted || lostRef.value) throw Object.assign(new Error("Worker execution was interrupted."), { name: "AbortError" });
 
-      if (!Array.isArray(claim.contract.isolation?.network?.allowlist) || !claim.contract.isolation.network.allowlist.includes(gateway.hostname.toLowerCase())) {
-        throw new Error("OmniRoute host is not present in the job network allowlist.");
-      }
       executionResult = execution;
       const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution);
       sealedResult = sealed;
