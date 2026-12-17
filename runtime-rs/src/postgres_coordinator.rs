@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     contract::JobContract,
     error::{RuntimeError, RuntimeResult},
-    ledger::{sign_event, digest},
+    ledger::{sign_event, verify_event, digest, LedgerEvent},
     state::JobState,
     store::{JobSnapshot, Lease},
 };
@@ -98,7 +98,7 @@ impl PostgresCoordinator {
             1,
             "JOB_RECEIVED",
             contract.created_at_ms,
-            "axiom-cloud-runtime",
+            "runtime",
             &contract_hash,
             None,
             event_payload,
@@ -161,6 +161,75 @@ impl PostgresCoordinator {
                 current_attempt: attempt,
             })
         }).transpose()
+    }
+
+
+    /// Revalidates the complete tenant-scoped append-only event chain before
+    /// a verifier or promotion service relies on its history.
+    pub fn verify_ledger(&self, tenant_id: &str, job_id: Uuid) -> RuntimeResult<()> {
+        if tenant_id.is_empty() || tenant_id.len() > 128 {
+            return Err(RuntimeError::InvalidContract("invalid tenant scope".into()));
+        }
+        let mut client = self.client.lock()
+            .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
+        let job = client.query_opt(
+            "SELECT contract_hash,sequence FROM axiom_jobs WHERE job_id=$1 AND tenant_id=$2",
+            &[&job_id,&tenant_id],
+        )?.ok_or(RuntimeError::JobNotFound)?;
+        let expected_contract: String = job.get::<_,String>(0).trim().to_owned();
+        let recorded_sequence: i64 = job.get(1);
+        let mut rows = client.query(
+            "SELECT event_id,sequence,event_type,actor,contract_hash,previous_hash,payload_digest,\
+                    encode(payload_bytes,'hex'),event_hash,encode(signature,'hex'),\
+                    (extract(epoch FROM occurred_at)*1000)::bigint \
+             FROM axiom_job_events WHERE job_id=$1 ORDER BY sequence ASC",
+            &[&job_id],
+        )?;
+        let mut expected_sequence = 1_i64;
+        let mut previous: Option<String> = None;
+        for row in rows.drain(..) {
+            let event_id: Uuid = row.get(0);
+            let sequence: i64 = row.get(1);
+            let event_type: String = row.get(2);
+            let actor: String = row.get(3);
+            let contract_hash: String = row.get::<_,String>(4).trim().to_owned();
+            let previous_hash: Option<String> = row.get::<_,Option<String>>(5)
+                .map(|value| value.trim().to_owned());
+            let payload_digest: String = row.get::<_,String>(6).trim().to_owned();
+            let payload_hex: String = row.get(7);
+            let event_hash: String = row.get::<_,String>(8).trim().to_owned();
+            let signature: String = row.get(9);
+            let occurred_at_ms: i64 = row.get(10);
+            if sequence != expected_sequence
+                || contract_hash != expected_contract
+                || previous_hash != previous
+            {
+                return Err(RuntimeError::Integrity("PostgreSQL event sequence or predecessor mismatch".into()));
+            }
+            let event = LedgerEvent {
+                event_id: event_id.to_string(),
+                job_id: job_id.to_string(),
+                sequence: u64::try_from(sequence)
+                    .map_err(|_| RuntimeError::Integrity("negative ledger sequence".into()))?,
+                event_type,
+                occurred_at_ms,
+                actor,
+                contract_hash,
+                previous_hash: previous_hash.clone(),
+                payload_digest,
+                payload_hex,
+                event_hash: event_hash.clone(),
+                signature,
+            };
+            verify_event(&self.signing_key,&event)?;
+            previous=Some(event_hash);
+            expected_sequence=expected_sequence.checked_add(1)
+                .ok_or_else(|| RuntimeError::Integrity("ledger sequence exhausted".into()))?;
+        }
+        if expected_sequence-1 != recorded_sequence {
+            return Err(RuntimeError::Integrity("job sequence does not match the durable event ledger".into()));
+        }
+        Ok(())
     }
 
     /// Claims at most one job. Worker identity is supplied by the trusted
