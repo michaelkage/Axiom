@@ -95,7 +95,13 @@ function buildContract(input, env, allowedHosts, now = Date.now) {
   const prompt = requiredText(input.prompt, 131072, "Task prompt");
   const repositoryUrl = validateRepositoryUrl(requiredText(input.repositoryUrl, 2048, "Repository URL"), allowedHosts);
   const branch = validateBranch(input.branch || "main");
-  const agent = typeof input.agent === "string" && /^[A-Za-z0-9._-]{1,80}$/.test(input.agent) ? input.agent : "build";
+  let agent;
+  if (input.agent !== undefined && input.agent !== null && input.agent !== "") {
+    if (typeof input.agent !== "string" || !/^[A-Za-z0-9._-]{1,80}$/.test(input.agent)) {
+      throw Object.assign(new Error("Agent name is invalid."), { statusCode: 400 });
+    }
+    agent = input.agent;
+  }
   const createdAt = now();
   const omniRouteHost = env.OMNIROUTE_BASE_URL ? new URL(env.OMNIROUTE_BASE_URL).hostname.toLowerCase() : null;
   const networkHosts = [...new Set([...allowedHosts, ...(omniRouteHost ? [omniRouteHost] : [])])].sort();
