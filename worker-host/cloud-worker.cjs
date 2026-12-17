@@ -46,10 +46,14 @@ function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = nul
       claim.lease.job_id !== claim.job_id || claim.lease.attempt_id !== claim.attempt_id ||
       typeof claim.lease.lease_id !== "string" || !claim.lease.lease_id ||
       !Number.isSafeInteger(claim.lease.fencing_token) || claim.lease.fencing_token < 1 ||
+      !Number.isSafeInteger(claim.lease.expires_at_ms) ||
       (requiredWorkerId && claim.lease.worker_id !== requiredWorkerId) ||
       !Number.isInteger(claim.attempt_number) || claim.attempt_number < 1 ||
       contract.isolation?.allow_production_writes !== false ||
       contract.isolation?.filesystem !== "git_worktree" || contract.commit_mode !== "human_approval" ||
+      contract.plugin_id !== "axiom-opencode-cloud-worker" || contract.plugin_version !== "1.0.0" ||
+      contract.trigger?.kind !== "immediate" ||
+      !Array.isArray(contract.criteria) || !contract.criteria.some(item => item?.kind === "artifact_integrity" && item.required === true) ||
       contract.max_attempts !== 3 || contract.budget?.max_retries !== 2) {
     throw new Error("Claimed job violates the cloud worker execution contract.");
   }
