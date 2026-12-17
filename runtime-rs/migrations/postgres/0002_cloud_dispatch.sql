@@ -45,7 +45,7 @@ BEGIN
  END IF;
  SELECT jobs.job_id, jobs.contract_json, jobs.contract_hash INTO v_job_id, v_contract, v_contract_hash
  FROM axiom_jobs AS jobs
- WHERE jobs.state IN ('ADMITTED','RETRY_WAIT')
+ WHERE jobs.state = 'ADMITTED'
  AND (jobs.expires_at IS NULL OR jobs.expires_at > clock_timestamp())
  AND NOT EXISTS (SELECT 1 FROM axiom_worker_leases AS lease WHERE lease.job_id=jobs.job_id AND lease.expires_at > clock_timestamp())
  ORDER BY jobs.created_at ASC, jobs.job_id ASC
@@ -62,6 +62,57 @@ BEGIN
  RETURN QUERY SELECT v_job_id,v_attempt_id,v_lease_id,v_attempt_number,v_contract,v_contract_hash,v_fencing_token,v_lease_expires_at;
 END;
 $$;
+
+
+CREATE OR REPLACE FUNCTION axiom_append_worker_event(
+ p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
+ p_event_id UUID,p_event_type TEXT,p_payload JSONB,p_payload_bytes BYTEA,
+ p_payload_digest CHAR(64),p_event_hash CHAR(64),p_signature BYTEA,p_key_id TEXT,
+ p_occurred_at TIMESTAMPTZ,p_new_state TEXT
+) RETURNS BIGINT
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $
+DECLARE
+ v_state TEXT; v_contract_hash CHAR(64); v_sequence BIGINT;
+ v_current_attempt UUID; v_job_expiry TIMESTAMPTZ; v_lease RECORD; v_previous_hash CHAR(64);
+BEGIN
+ IF p_new_state NOT IN ('SANDBOX_CREATING','EXECUTING','OUTPUT_SEALED')
+ OR p_event_type IS NULL OR length(p_event_type) NOT BETWEEN 1 AND 128
+ OR p_payload IS NULL OR p_payload_bytes IS NULL OR octet_length(p_payload_bytes)>65536 THEN
+  RAISE EXCEPTION 'invalid worker event envelope';
+ END IF;
+
+ -- Lock in the same job-then-lease order used by lease acquisition.
+ SELECT state,contract_hash,sequence,current_attempt_id,expires_at
+ INTO v_state,v_contract_hash,v_sequence,v_current_attempt,v_job_expiry
+ FROM axiom_jobs WHERE job_id=p_job_id FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'job not found'; END IF;
+
+ SELECT lease.* INTO v_lease FROM axiom_worker_leases AS lease
+ WHERE lease.job_id=p_job_id FOR UPDATE;
+ IF NOT FOUND
+ OR v_lease.attempt_id IS DISTINCT FROM p_attempt_id
+ OR v_lease.lease_id IS DISTINCT FROM p_lease_id
+ OR v_lease.worker_id IS DISTINCT FROM p_worker_id
+ OR v_lease.fencing_token IS DISTINCT FROM p_fencing_token
+ OR v_lease.expires_at<=clock_timestamp()
+ OR v_current_attempt IS DISTINCT FROM p_attempt_id
+ OR (v_job_expiry IS NOT NULL AND v_job_expiry<=clock_timestamp()) THEN
+  RAISE EXCEPTION 'lease lost; worker event rejected';
+ END IF;
+
+ SELECT event_hash INTO v_previous_hash FROM axiom_job_events
+ WHERE job_id=p_job_id AND sequence=v_sequence;
+ IF v_sequence>0 AND v_previous_hash IS NULL THEN
+  RAISE EXCEPTION 'job ledger predecessor is missing';
+ END IF;
+
+ RETURN axiom_append_event(
+  p_job_id,p_event_id,p_event_type,p_worker_id,p_attempt_id,
+  v_contract_hash,v_previous_hash,p_payload,p_payload_bytes,
+  p_payload_digest,p_event_hash,p_signature,p_key_id,p_occurred_at,p_new_state
+ );
+END;
+$;
 
 CREATE OR REPLACE FUNCTION axiom_heartbeat_attempt(
  p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
@@ -119,10 +170,12 @@ $$;
 
 REVOKE ALL ON axiom_job_attempts FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) FROM PUBLIC;
 GRANT SELECT ON axiom_job_attempts TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) TO axiom_runtime;
 COMMIT;
