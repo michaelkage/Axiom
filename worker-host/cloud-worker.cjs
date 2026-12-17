@@ -33,6 +33,9 @@ function createCloudWorker(options = {}) {
   const pollMs = boundedInteger(options.pollMs ?? process.env.AXIOM_CLOUD_POLL_MS, 1500, 100, 60000, "pollMs");
   const concurrency = boundedInteger(options.concurrency ?? process.env.AXIOM_CLOUD_CONCURRENCY, 1, 1, 16, "concurrency");
   const onEvent = typeof options.onEvent === "function" ? options.onEvent : () => {};
+  const emit = event => {
+    try { onEvent(event); } catch { /* Observability must never control job execution. */ }
+  };
   const active = new Map();
   let stopping = false;
   let loopPromise = null;
@@ -44,7 +47,7 @@ function createCloudWorker(options = {}) {
     const heartbeatStop = new AbortController();
     const state = { controller, leaseLost: false, shutdownRequested: false };
     active.set(jobId, state);
-    const event = (type, detail = {}) => { try { onEvent({ type, workerId, jobId, ...detail }); } catch {} };
+    const event = (type, detail = {}) => emit({ type, workerId, jobId, ...detail });
     try {
       if (!await store.markRunning(jobId, leaseToken)) {
         state.leaseLost = true;
@@ -130,13 +133,13 @@ function createCloudWorker(options = {}) {
         let job;
         try { job = await store.claimNextJob(workerId, leaseSeconds); }
         catch (error) {
-          onEvent({ type: "queue.error", workerId, error: String(error?.message || error).slice(0, 500) });
+          emit({ type: "queue.error", workerId, error: String(error?.message || error).slice(0, 500) });
           break;
         }
         if (!job) break;
         claimed = true;
         if (!job.id || !job.lease_token) {
-          onEvent({ type: "queue.invalid_claim", workerId });
+          emit({ type: "queue.invalid_claim", workerId });
           break;
         }
         void execute(job);
