@@ -62,6 +62,7 @@ function parseAllowedHosts(env) {
     if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || (url.port && url.port !== "443")) throw new Error("OMNIROUTE_BASE_URL must use HTTPS port 443 without embedded credentials, query strings or fragments.");
     hosts.add(url.hostname.toLowerCase());
   }
+  if (hosts.size < 2 || hosts.size > 64) throw new Error("AXIOM_CLOUD_ALLOWED_NETWORK_HOSTS must resolve to 2..64 exact hostnames.");
   return [...hosts].sort();
 }
 
