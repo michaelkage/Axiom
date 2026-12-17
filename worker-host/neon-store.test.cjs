@@ -20,6 +20,8 @@ function fakePool(responses = []) {
 test("creates run, initial planning job and event in one transaction", async () => {
   const pool = fakePool([
     { rows: [] },
+    { rows: [] },
+    { rows: [] },
     { rows: [{ id: "run-1", status: "active" }] },
     { rows: [] },
     { rows: [] }
@@ -40,6 +42,8 @@ test("creates run, initial planning job and event in one transaction", async () 
 
 test("rolls back run creation when initial job insert fails", async () => {
   const pool = fakePool([
+    { rows: [] },
+    { rows: [] },
     { rows: [] },
     { rows: [{ id: "run-1" }] },
     Object.assign(new Error("insert failed"), { code: "XX000" })
