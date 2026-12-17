@@ -22,6 +22,7 @@ function fakeChild() {
     child.emit("exit", 0, child.signalCode);
     return true;
   };
+  child.stdin.on("finish", () => { child.exitCode = 0; child.emit("exit", 0, null); });
   child.stdin.on("data", chunk => {
     for (const line of chunk.toString().split("\n").filter(Boolean)) {
       const request = JSON.parse(line);
