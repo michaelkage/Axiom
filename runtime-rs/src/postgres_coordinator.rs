@@ -346,7 +346,7 @@ impl PostgresCoordinator {
             append_trusted_event(
                 &mut transaction,&self.signing_key,&self.key_id,job_id,Some(attempt_id),
                 &contract_hash,&mut sequence,&mut previous_hash,
-                "WORKER_ATTEMPT_INTERRUPTED","axiom-recovery-service",
+                "WORKER_ATTEMPT_RECONCILED","axiom-recovery-service",
                 json!({"attempt_number":attempt_number,"previous_status":attempt_status,"reason":if finished_at.is_some() {"execution_failed"} else {"lease_expired"}}),
                 JobState::RetryWait,database_now_ms,
             )?;
