@@ -22,6 +22,8 @@ pub enum RuntimeError {
     Storage(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("PostgreSQL coordinator error: {0}")]
+    Postgres(#[from] postgres::Error),
     #[error("cryptographic operation failed")]
     Crypto,
 }
