@@ -97,7 +97,7 @@ test("pause and resume are owner-scoped transactions with durable events", async
   assert.match(sql[1], /status='paused'/);
   assert.match(sql[2], /run\.paused/);
   assert.match(sql[5], /status='active'/);
-  assert.match(sql[5], /run\.resumed/);
+  assert.match(sql[6], /run\.resumed/);
 });
 
 test("pause and resume reject wrong owners and terminal or stopped runs", async () => {
