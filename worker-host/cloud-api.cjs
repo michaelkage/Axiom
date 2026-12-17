@@ -220,17 +220,23 @@ function createCloudApi(options = {}) {
     async start({ host = env.AXIOM_CLOUD_API_HOST || "0.0.0.0", port = Number(env.PORT || env.AXIOM_CLOUD_API_PORT || 8788) } = {}) {
       if (server) throw new Error("Cloud API is already started.");
       await coordinator.start();
-      server = http.createServer((req, res) => {
-        void handle(req, res).catch(() => {
-          if (!res.headersSent) send(res, 500, { error: "Cloud API request failed." });
-          else res.destroy();
+      try {
+        server = http.createServer((req, res) => {
+          void handle(req, res).catch(() => {
+            if (!res.headersSent) send(res, 500, { error: "Cloud API request failed." });
+            else res.destroy();
+          });
         });
-      });
-      await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(port, host, resolve);
-      });
-      return server.address();
+        await new Promise((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(port, host, resolve);
+        });
+        return server.address();
+      } catch (error) {
+        server = null;
+        await coordinator.close();
+        throw error;
+      }
     },
     async stop() {
       if (server) await new Promise(resolve => server.close(resolve));
