@@ -31,7 +31,7 @@ function main() {
   process.once("SIGINT", () => forward("SIGINT"));
   process.once("SIGTERM", () => forward("SIGTERM"));
   child.once("error", () => {
-    process.stderr.write("Axiom cloud API process could not be started.\n");
+    process.stderr.write("Axiom cloud API process could not be started.\\n");
     process.exitCode = 1;
   });
   child.once("exit", (code, signal) => {
@@ -39,9 +39,13 @@ function main() {
   });
 }
 
-try {
-  main();
-} catch (error) {
-  process.stderr.write(String(error.message || error).slice(0, 300) + "\n");
-  process.exitCode = 1;
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    process.stderr.write(String(error.message || error).slice(0, 300) + "\\n");
+    process.exitCode = 1;
+  }
 }
+
+module.exports = { loadSigningKey };
