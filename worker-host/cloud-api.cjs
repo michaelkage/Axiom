@@ -237,7 +237,7 @@ function createCloudApi(options = {}) {
           limit,
         });
         const nextAfterSequence = events.length ? events[events.length - 1].sequence : afterSequence;
-        return send(res, 200, { events, next_after_sequence: nextAfterSequence, has_more: events.length === limit });
+        return send(res, 200, { events, next_after_sequence: nextAfterSequence });
       } catch (error) {
         return send(res, error.code === -32004 ? 404 : error.code === -32602 ? 400 : 503, {
           error: error.code === -32013 ? "Job event integrity verification failed." : "Job event replay failed.",
