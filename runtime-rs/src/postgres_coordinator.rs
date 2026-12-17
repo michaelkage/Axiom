@@ -245,6 +245,125 @@ impl PostgresCoordinator {
         snapshot_for_tenant(&mut client,job_id,tenant_id)
     }
 
+    /// Reconciles failed or lease-expired attempts. This trusted API/scheduler
+    /// operation verifies the ledger, marks crashed attempts interrupted, and
+    /// moves eligible jobs through RETRY_WAIT before re-admission.
+    pub fn reconcile_expired_attempts(&self, limit: usize, occurred_at_ms: i64) -> RuntimeResult<usize> {
+        if !(1..=100).contains(&limit) {
+            return Err(RuntimeError::InvalidContract("reconciliation batch must be 1..=100".into()));
+        }
+        let candidates = {
+            let mut client = self.client.lock()
+                .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
+            client.query(
+                "SELECT job.job_id,job.tenant_id \
+                 FROM axiom_jobs AS job \
+                 JOIN axiom_job_attempts AS attempt ON attempt.job_id=job.job_id AND attempt.attempt_id=job.current_attempt_id \
+                 LEFT JOIN axiom_worker_leases AS lease ON lease.job_id=job.job_id \
+                 WHERE job.state IN ('SANDBOX_CREATING','EXECUTING') \
+                   AND (attempt.finished_at IS NOT NULL OR lease.job_id IS NULL OR lease.expires_at<=clock_timestamp()) \
+                 ORDER BY job.created_at ASC,job.job_id ASC LIMIT $1",
+                &[&(limit as i64)],
+            )?
+        };
+
+        let mut recovered = 0usize;
+        for candidate in candidates {
+            let job_id: Uuid = candidate.get(0);
+            let tenant_id: String = candidate.get(1);
+            self.verify_ledger(&tenant_id,job_id)?;
+
+            let mut client = self.client.lock()
+                .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
+            let mut transaction = client.transaction()?;
+            let job = transaction.query_opt(
+                "SELECT contract_json,contract_hash,state,sequence,expires_at,current_attempt_id \
+                 FROM axiom_jobs WHERE job_id=$1 AND tenant_id=$2 FOR UPDATE",
+                &[&job_id,&tenant_id],
+            )?;
+            let Some(job) = job else {
+                transaction.rollback()?;
+                continue;
+            };
+            let contract_json: Value = job.get(0);
+            let contract_hash: String = job.get::<_,String>(1).trim().to_owned();
+            let state = parse_job_state(&job.get::<_,String>(2))?;
+            let mut sequence: i64 = job.get(3);
+            let job_expiry: Option<SystemTime> = job.get(4);
+            let attempt_id: Uuid = job.get(5);
+            if !matches!(state,JobState::SandboxCreating | JobState::Executing) {
+                transaction.rollback()?;
+                continue;
+            }
+
+            let lease = transaction.query_opt(
+                "SELECT attempt_id,expires_at FROM axiom_worker_leases WHERE job_id=$1 FOR UPDATE",
+                &[&job_id],
+            )?;
+            if let Some(ref lease_row) = lease {
+                let lease_attempt: Uuid = lease_row.get(0);
+                let lease_expiry: SystemTime = lease_row.get(1);
+                if lease_attempt != attempt_id {
+                    return Err(RuntimeError::Integrity("current job attempt does not match its lease".into()));
+                }
+                if lease_expiry > SystemTime::now() {
+                    transaction.rollback()?;
+                    continue;
+                }
+            }
+
+            let attempt = transaction.query_opt(
+                "SELECT attempt_number,status,finished_at FROM axiom_job_attempts \
+                 WHERE job_id=$1 AND attempt_id=$2 FOR UPDATE",
+                &[&job_id,&attempt_id],
+            )?.ok_or_else(|| RuntimeError::Integrity("current job attempt record is missing".into()))?;
+            let attempt_number: i32 = attempt.get(0);
+            let attempt_status: String = attempt.get(1);
+            let finished_at: Option<SystemTime> = attempt.get(2);
+            if finished_at.is_none() {
+                transaction.execute(
+                    "UPDATE axiom_job_attempts SET status='INTERRUPTED',finished_at=clock_timestamp(),heartbeat_at=clock_timestamp() \
+                     WHERE job_id=$1 AND attempt_id=$2 AND finished_at IS NULL",
+                    &[&job_id,&attempt_id],
+                )?;
+            } else if attempt_status != "EXECUTION_FAILED" && attempt_status != "INTERRUPTED" {
+                return Err(RuntimeError::Integrity("unexpected terminal attempt state during recovery".into()));
+            }
+
+            let max_attempts = contract_json.get("max_attempts").and_then(Value::as_u64).unwrap_or(3);
+            let job_expired = job_expiry.is_some_and(|expiry| expiry <= SystemTime::now());
+            let retry_exhausted = u64::try_from(attempt_number).unwrap_or(u64::MAX) >= max_attempts;
+            let previous: String = transaction.query_one(
+                "SELECT event_hash FROM axiom_job_events WHERE job_id=$1 AND sequence=$2",
+                &[&job_id,&sequence],
+            )?.get(0);
+            let mut previous_hash = Some(previous.trim().to_owned());
+            append_trusted_event(
+                &mut transaction,&self.signing_key,&self.key_id,job_id,Some(attempt_id),
+                &contract_hash,&mut sequence,&mut previous_hash,
+                "WORKER_ATTEMPT_INTERRUPTED","axiom-recovery-service",
+                json!({"attempt_number":attempt_number,"previous_status":attempt_status,"reason":if finished_at.is_some() {"execution_failed"} else {"lease_expired"}}),
+                JobState::RetryWait,occurred_at_ms,
+            )?;
+
+            let (event_type,next_state,payload) = if job_expired {
+                ("JOB_EXPIRED",JobState::Expired,json!({"reason":"job_deadline_expired"}))
+            } else if retry_exhausted {
+                ("JOB_RETRY_EXHAUSTED",JobState::Quarantined,json!({"attempt_number":attempt_number,"max_attempts":max_attempts}))
+            } else {
+                ("JOB_REQUEUED",JobState::Admitted,json!({"next_attempt":attempt_number+1}))
+            };
+            append_trusted_event(
+                &mut transaction,&self.signing_key,&self.key_id,job_id,Some(attempt_id),
+                &contract_hash,&mut sequence,&mut previous_hash,
+                event_type,"axiom-recovery-service",payload,next_state,occurred_at_ms,
+            )?;
+            transaction.commit()?;
+            recovered += 1;
+        }
+        Ok(recovered)
+    }
+
     pub fn get(&self, tenant_id: &str, job_id: Uuid) -> RuntimeResult<Option<JobSnapshot>> {
         if tenant_id.is_empty() || tenant_id.len() > 128 {
             return Err(RuntimeError::InvalidContract("invalid tenant scope".into()));
@@ -632,6 +751,55 @@ fn validate_object_uri(uri: Option<&str>) -> RuntimeResult<()> {
     {
         return Err(RuntimeError::InvalidContract("workspace and checkpoint references must be bounded opaque object-storage URIs without embedded credentials".into()));
     }
+    Ok(())
+}
+
+fn append_trusted_event(
+    transaction: &mut postgres::Transaction<'_>,
+    signing_key: &[u8],
+    key_id: &str,
+    job_id: Uuid,
+    attempt_id: Option<Uuid>,
+    contract_hash: &str,
+    sequence: &mut i64,
+    previous_hash: &mut Option<String>,
+    event_type: &str,
+    actor: &str,
+    payload: Value,
+    next_state: JobState,
+    occurred_at_ms: i64,
+) -> RuntimeResult<()> {
+    let payload_bytes = serde_json::to_vec(&payload)?;
+    let next_sequence = sequence.checked_add(1)
+        .ok_or_else(|| RuntimeError::Integrity("job event sequence exhausted".into()))?;
+    let event_id = Uuid::new_v4();
+    let event = sign_event(
+        signing_key,
+        &event_id.to_string(),
+        &job_id.to_string(),
+        u64::try_from(next_sequence)
+            .map_err(|_| RuntimeError::Integrity("invalid next event sequence".into()))?,
+        event_type,
+        occurred_at_ms,
+        actor,
+        contract_hash,
+        previous_hash.clone(),
+        &payload_bytes,
+    )?;
+    let signature = hex::decode(&event.signature)
+        .map_err(|_| RuntimeError::Integrity("generated ledger signature is invalid".into()))?;
+    let payload_json = Json(payload);
+    let occurred_at = system_time_from_millis(occurred_at_ms)?;
+    transaction.query_one(
+        "SELECT axiom_append_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+        &[
+            &job_id,&event_id,&event_type,&actor,&attempt_id,&contract_hash,
+            &previous_hash,&payload_json,&payload_bytes,&event.payload_digest,
+            &event.event_hash,&signature,&key_id,&occurred_at,&next_state.as_str(),
+        ],
+    )?;
+    *sequence = next_sequence;
+    *previous_hash = Some(event.event_hash);
     Ok(())
 }
 
