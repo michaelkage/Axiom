@@ -59,6 +59,10 @@ function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = nul
   }
   const prompt = contract.desired_outcome?.prompt;
   const branch = contract.labels?.branch;
+  const agent = contract.desired_outcome?.agent;
+  if (agent !== undefined && (typeof agent !== "string" || !/^[A-Za-z0-9._-]{1,80}$/.test(agent))) {
+    throw new Error("Claimed OpenCode agent name is invalid.");
+  }
   if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 131072 ||
       typeof branch !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(branch) ||
       branch === "@" || branch.includes("..") || branch.endsWith("/") || branch.endsWith(".lock") || branch.includes("@{") ||
@@ -95,7 +99,7 @@ function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = nul
     prompt: prompt.trim(),
     branch,
     repositoryUrl: contract.target,
-    agent: contract.desired_outcome.agent || "build",
+    agent,
     title: contract.description,
     wallTimeMs: contract.budget.max_wall_time_ms,
   };
