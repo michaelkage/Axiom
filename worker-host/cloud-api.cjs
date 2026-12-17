@@ -192,11 +192,11 @@ function createCloudApi(options = {}) {
         const snapshot = await coordinator.call("job.submit", { contract });
         let admitted = snapshot;
         if (["RECEIVED", "VALIDATING", "QUEUED"].includes(snapshot.state)) {
-          admitted = await coordinator.call("job.admit", { tenant_id: tenantId, job_id: contract.job_id, occurred_at_ms: Date.now() });
+          admitted = await coordinator.call("job.admit", { tenant_id: tenantId, job_id: snapshot.job_id, occurred_at_ms: Date.now() });
         }
         return send(res, snapshot.state === "RECEIVED" ? 202 : 200, { job: admitted });
       } catch (error) {
-        const status = error.code === -32009 ? 409 : error.statusCode || 400;
+        const status = error.code === -32009 ? 409 : error.code === -32602 ? 400 : error.statusCode || 503;
         return send(res, status, { error: String(error.message || error).slice(0, 500) });
       }
     }
