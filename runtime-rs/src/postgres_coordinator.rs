@@ -1,8 +1,8 @@
 use native_tls::TlsConnector;
-use postgres::{types::Json, Client, Config, SslMode};
+use postgres::{config::SslMode, types::Json, Client, Config};
 use postgres_native_tls::MakeTlsConnector;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     str::FromStr,
     sync::Mutex,
@@ -81,7 +81,7 @@ impl PostgresCoordinator {
         let tls = TlsConnector::builder()
             .build()
             .map_err(|error| RuntimeError::Integrity(format!("could not initialize PostgreSQL TLS: {error}")))?;
-        let client = Client::connect(&config, MakeTlsConnector::new(tls))?;
+        let client = config.connect(MakeTlsConnector::new(tls))?;
         Ok(Self { client: Mutex::new(client), signing_key, key_id })
     }
 
@@ -128,7 +128,7 @@ impl PostgresCoordinator {
                 &expires_at,
                 &event_id,
                 &payload_json,
-                &event_payload[..],
+                &&event_payload[..],
                 &event.payload_digest,
                 &event.event_hash,
                 &signature,
