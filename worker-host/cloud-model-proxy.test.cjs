@@ -11,6 +11,26 @@ test("model proxy rejects insecure, credentialed and non-v1 upstream URLs", () =
   assert.throws(() => createOmniRouteModelProxy({ baseUrl: "https://models.example:8443/v1", apiKey: "x".repeat(32), model: "test-model", tokenBudget: 120_000 }));
 });
 
+test("model proxy refuses requests after the durable token budget is exhausted", async t => {
+  let reserved = 0;
+  const proxy = createOmniRouteModelProxy({
+    baseUrl: "https://models.example/v1",
+    apiKey: "upstream-secret-key-value",
+    model: "test-model",
+    tokenBudget: 120_000,
+    reserveTokens: async requested => { reserved += requested; return 0; },
+  });
+  const config = await proxy.start();
+  t.after(() => proxy.stop());
+  const response = await fetch(config.baseUrl + "/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + config.apiKey },
+    body: JSON.stringify({ model: "test-model", messages: [{ role: "user", content: "hello" }] }),
+  });
+  assert.equal(response.status, 429);
+  assert.equal(reserved, 8_192);
+});
+
 test("loopback model proxy requires its per-attempt bearer token and restricts routes", async t => {
   const proxy = createOmniRouteModelProxy({
     baseUrl: "https://models.example/v1",
