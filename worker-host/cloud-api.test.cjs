@@ -35,7 +35,7 @@ test("buildContract binds tenant to server configuration and creates bounded pol
   assert.equal(contract.budget.max_concurrent_children, 1);
   assert.equal(contract.budget.max_memory_bytes, 536_870_912);
   assert.equal(contract.isolation.allow_production_writes, false);
-  assert.deepEqual(contract.isolation.network.allowlist, hosts);
+  assert.deepEqual(contract.isolation.network.allowlist, [...hosts].sort());
   assert.equal(contract.commit_mode, "human_approval");
 });
 
