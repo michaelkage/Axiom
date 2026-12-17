@@ -72,12 +72,23 @@ test("sealed artifact manifest records the actual Git HEAD commit", async () => 
     const sealed = await sealWorkspace(
       root, claim, workspace, baseCommit,
       { exitCode: 0, summary: "ok" }, gitHome, originalConfig,
+      {
+        async put(key, bytes) {
+          return {
+            uri: "s3://axiom-test/" + key,
+            digest: require("./s3-artifact-store.cjs").sha256(bytes),
+            sizeBytes: bytes.length,
+          };
+        },
+      },
     );
     const actualHead = execFileSync("git", ["-C", workspace, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     assert.equal(sealed.manifest.head_commit, actualHead);
     assert.match(sealed.manifest.head_commit, /^[a-f0-9]{40,64}$/i);
     assert.equal(sealed.manifest.base_commit, baseCommit);
     assert.equal(sealed.manifest.patch_bytes > 0, true);
+    assert.equal(sealed.manifest.patch_uri.startsWith("s3://axiom-test/"), true);
+    assert.equal(sealed.manifestUri.startsWith("s3://axiom-test/"), true);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
