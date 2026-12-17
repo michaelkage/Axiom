@@ -70,6 +70,8 @@ jobs:
 
       - name: Run desktop host tests
         run: pnpm run test:desktop
+      - name: Run cloud worker host tests
+        run: npm --prefix worker-host test
 
       - name: Install bundled runtime for end-to-end tests
         working-directory: desktop
