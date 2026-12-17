@@ -17,6 +17,12 @@ BEGIN
  IF has_function_privilege('axiom_worker','axiom_append_event','EXECUTE') THEN
   RAISE EXCEPTION 'worker role must not have unrestricted ledger append capability';
  END IF;
+ IF has_function_privilege('axiom_worker','axiom_lock_job_for_update(uuid,text)','EXECUTE') THEN
+  RAISE EXCEPTION 'worker role must not receive coordinator row-lock capabilities';
+ END IF;
+ IF NOT has_function_privilege('axiom_runtime','axiom_lock_job_for_update(uuid,text)','EXECUTE') THEN
+  RAISE EXCEPTION 'trusted runtime role is missing coordinator lock capability';
+ END IF;
  SELECT * INTO v_idem_first FROM axiom_submit_job(
  v_idem_job,'cloud-dispatch-test','stable-idempotency',
  jsonb_build_object('job_id',v_idem_job,'created_at_ms',1000,'expires_at_ms',4102444800000,'description','same task'),
