@@ -105,6 +105,20 @@ function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = nul
   };
 }
 
+function gitEnvironment(gitHome, proxyEnvironment = {}) {
+  return {
+    ...Object.fromEntries(GIT_ENV_ALLOWLIST
+      .filter(key => typeof process.env[key] === "string")
+      .map(key => [key, process.env[key]])),
+    HOME: gitHome,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "Never",
+    ...proxyEnvironment,
+  };
+}
+
 async function git(directory, args, signal, gitHome) {
   const result = await execFileAsync("git", ["-C", directory, ...args], {
     timeout: 120_000,
