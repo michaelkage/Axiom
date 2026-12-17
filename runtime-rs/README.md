@@ -18,6 +18,25 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 - PostgreSQL 15+ distributed-coordination migration with atomic idempotent job submission, database-clock lease acquisition/renewal/validation/release, fencing and job-deadline enforcement, atomic event append/state/outbox transactions, a non-login least-privilege runtime role, transactional inbox/outbox tables and append-only event enforcement.
 - Signed ledger checkpoint format and compare-and-set external-anchor interface.
 
+## Local JSON-RPC service
+
+The kernel exposes a bounded newline-delimited JSON-RPC 2.0 service over standard input/output. Build it with `cargo build --release --bin axiom-runtime`, then launch the resulting executable with `serve --stdio`.
+
+The host must supply:
+
+- `AXIOM_RUNTIME_DB_PATH`: an absolute path to a private runtime database file in the application's protected data directory.
+- `AXIOM_RUNTIME_SIGNING_KEY_HEX`: at least 32 bytes of cryptographically random key material encoded as hexadecimal. Retrieve it from OS-backed secret storage; never place it in a project, command-line argument, or log.
+
+Supported methods:
+
+- `runtime.health` — protocol and runtime readiness.
+- `job.submit` — validates and durably submits a versioned `JobContract`; parameters are `{"contract": ...}`.
+- `job.get` — retrieves a job snapshot by UUID; parameters are `{"job_id": "..."}`.
+
+Frames are limited to 1 MiB. The service emits protocol responses only on stdout and diagnostics only on stderr. Unknown methods, malformed requests, invalid parameters and oversized frames return JSON-RPC errors. The service intentionally does not execute commands or grant capabilities; those operations require the separately implemented sandbox and policy adapters.
+
+This is the first host-facing protocol boundary. The Electron sidecar supervisor, packaged per-platform binaries, lifecycle/event streaming, scheduler admission and privileged-operation integration remain follow-on integration work; do not treat the protocol executable alone as complete desktop integration.
+
 ## Build and test
 
 ```sh
