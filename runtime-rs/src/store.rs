@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -37,7 +37,13 @@ pub struct JobStore {
 impl JobStore {
     pub fn open(path: impl AsRef<std::path::Path>, signing_key: Vec<u8>) -> RuntimeResult<Self> {
         if signing_key.len() < 32 { return Err(RuntimeError::Crypto); }
-        let connection = Connection::open(path)?;
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -326,6 +332,19 @@ mod tests {
             max_attempts: 1, criteria: vec![AcceptanceCriterion { id: "integrity".into(), kind: CriterionKind::ArtifactIntegrity, configuration: serde_json::json!({}), required: true }],
             commit_mode: CommitMode::Never, target: "local".into(), labels: BTreeMap::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_database_symlink_substitution() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.sqlite");
+        let link = dir.path().join("linked.sqlite");
+        std::fs::write(&target, b"not a database").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(JobStore::open(&link, vec![9; 32]).is_err());
     }
 
     #[test]
