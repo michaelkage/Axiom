@@ -121,15 +121,26 @@ function createOmniRouteModelProxy(options = {}) {
     });
 
     let bytes = 0;
+    let oversized = false;
     req.on("data", chunk => {
       bytes += chunk.length;
-      if (bytes > MAX_REQUEST_BYTES) upstreamRequest.destroy(new Error("Model request exceeded the body limit."));
+      if (bytes > MAX_REQUEST_BYTES && !oversized) {
+        oversized = true;
+        req.unpipe(upstreamRequest);
+        upstreamRequest.destroy();
+        if (!res.headersSent) {
+          res.writeHead(413, { "cache-control": "no-store" });
+          res.end();
+        }
+        req.resume();
+      }
     });
     req.once("aborted", () => upstreamRequest.destroy());
     res.once("close", () => {
       if (!res.writableFinished) upstreamRequest.destroy();
     });
     upstreamRequest.once("error", () => {
+      if (oversized) return;
       if (!res.headersSent) {
         res.writeHead(502, { "cache-control": "no-store" });
         res.end();
