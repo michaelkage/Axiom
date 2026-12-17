@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const { createCloudApi, buildContract, validateRepositoryUrl, validateBranch } = require("./cloud-api.cjs");
 
 const env = {
@@ -162,4 +163,45 @@ test("cloud API replays verified job events with a bounded tenant-scoped cursor"
 
   const invalid = await fetch(base + "/v1/jobs/00000000-0000-4000-8000-000000000001/events?after=-1&limit=101", { headers });
   assert.equal(invalid.status, 400);
+});
+
+test("cloud API serves only event-bound, integrity-checked attempt artifacts", async t => {
+  const jobId = "00000000-0000-4000-8000-000000000001";
+  const attemptId = "00000000-0000-4000-8000-000000000002";
+  const prefix = "s3://artifacts.example/axiom/" + jobId + "/" + attemptId + "/";
+  const patch = Buffer.from("diff --git a/a.txt b/a.txt\\n");
+  const digest = value => crypto.createHash("sha256").update(value).digest("hex");
+  const manifest = Buffer.from(JSON.stringify({ schema_version: 1, job_id: jobId, attempt_id: attemptId, patch_uri: prefix + "changes.patch", patch_digest: digest(patch), patch_bytes: patch.length }));
+  const sealed = { attempt_id: attemptId, artifact_uri: prefix + "manifest.json", artifact_digest: digest(manifest), patch_uri: prefix + "changes.patch", patch_digest: digest(patch), patch_bytes: patch.length };
+  const calls = [];
+  const coordinator = {
+    async start() {}, async close() {},
+    async call(method, params) {
+      calls.push({ method, params });
+      if (method === "job.reconcile") return { recovered: 0 };
+      if (method === "job.events") return [{ sequence: 1, event_type: "WORKER_OUTPUT_SEALED", payload_hex: Buffer.from(JSON.stringify(sealed)).toString("hex") }];
+      throw new Error("unexpected coordinator method");
+    },
+  };
+  const artifactStore = { async get(uri, expectedDigest, maxBytes) {
+    const bytes = uri.endsWith("manifest.json") ? manifest : patch;
+    assert.equal(digest(bytes), expectedDigest);
+    assert.ok(bytes.length <= maxBytes);
+    return { bytes, digest: expectedDigest, sizeBytes: bytes.length };
+  } };
+  const api = createCloudApi({ env, coordinator, artifactStore });
+  const address = await api.start({ host: "127.0.0.1", port: 0 });
+  t.after(() => api.stop());
+  const base = "http://127.0.0.1:" + address.port;
+  const headers = { authorization: "Bearer " + env.AXIOM_CLOUD_API_TOKEN };
+  const manifestResponse = await fetch(base + "/v1/jobs/" + jobId + "/attempts/" + attemptId + "/artifacts/manifest", { headers });
+  assert.equal(manifestResponse.status, 200);
+  assert.equal(manifestResponse.headers.get("content-type"), "application/json");
+  assert.equal(manifestResponse.headers.get("cache-control"), "private, no-store");
+  assert.equal(Buffer.from(await manifestResponse.arrayBuffer()).toString(), manifest.toString());
+  const patchResponse = await fetch(base + "/v1/jobs/" + jobId + "/attempts/" + attemptId + "/artifacts/patch", { headers });
+  assert.equal(patchResponse.status, 200);
+  assert.equal(patchResponse.headers.get("content-type"), "application/vnd.axiom.git-patch");
+  assert.equal(Buffer.from(await patchResponse.arrayBuffer()).toString(), patch.toString());
+  assert.ok(calls.filter(call => call.method === "job.events").every(call => call.params.tenant_id === env.AXIOM_CLOUD_TENANT_ID));
 });
