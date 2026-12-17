@@ -27,6 +27,8 @@ function createOmniRouteModelProxy(options = {}) {
   const upstreamKey = options.apiKey;
   const model = options.model;
   const tokenBudget = options.tokenBudget;
+  const reserveTokens = options.reserveTokens;
+  if (reserveTokens !== undefined && typeof reserveTokens !== "function") throw new Error("Model token reservation callback must be a function.");
   if (typeof upstreamBase !== "string" || typeof upstreamKey !== "string" || upstreamKey.length < 16 ||
       typeof model !== "string" || !/^[A-Za-z0-9._:/-]{1,160}$/.test(model) ||
       !Number.isSafeInteger(tokenBudget) || tokenBudget < 1 || tokenBudget > 120_000) {
@@ -154,14 +156,21 @@ function createOmniRouteModelProxy(options = {}) {
         res.end();
         return;
       }
-      const allowed = Math.min(requested, MAX_OUTPUT_TOKENS_PER_REQUEST, remainingTokens);
-      if (allowed < 1) {
+      const allowed = reserveTokens
+        ? await reserveTokens(Math.min(requested, MAX_OUTPUT_TOKENS_PER_REQUEST))
+        : Math.min(requested, MAX_OUTPUT_TOKENS_PER_REQUEST, remainingTokens);
+      if (allowed === 0) {
         res.writeHead(429, { "retry-after": "60", "cache-control": "no-store" });
         res.end();
         return;
       }
+      if (!Number.isSafeInteger(allowed) || allowed < 1 || allowed > Math.min(requested, MAX_OUTPUT_TOKENS_PER_REQUEST)) {
+        res.writeHead(502, { "cache-control": "no-store" });
+        res.end();
+        return;
+      }
       body[field] = allowed;
-      remainingTokens -= allowed;
+      if (!reserveTokens) remainingTokens -= allowed;
       bodyBuffer = Buffer.from(JSON.stringify(body));
     }
 
