@@ -71,6 +71,15 @@ DECLARE v_job axiom_cloud.jobs; v_token uuid := gen_random_uuid();
 BEGIN
  IF p_worker_id IS NULL OR length(trim(p_worker_id)) = 0 OR length(p_worker_id) > 200 THEN RAISE EXCEPTION 'worker_id must be 1-200 characters'; END IF;
  IF p_lease_seconds < 15 OR p_lease_seconds > 900 THEN RAISE EXCEPTION 'lease duration must be between 15 and 900 seconds'; END IF;
+ UPDATE axiom_cloud.job_attempts a
+ SET status = 'lease_lost', finished_at = now(),
+     error = jsonb_build_object('code','lease_expired','message','Worker lease expired before completion')
+ FROM axiom_cloud.jobs j
+ WHERE a.lease_token = j.lease_token
+   AND j.status IN ('leased','running','reviewing')
+   AND j.lease_expires_at < now()
+   AND a.status = 'running';
+
  UPDATE axiom_cloud.jobs
  SET status = CASE WHEN attempt_count >= max_attempts THEN 'failed' ELSE 'queued' END,
      lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, heartbeat_at = NULL, updated_at = now(),
