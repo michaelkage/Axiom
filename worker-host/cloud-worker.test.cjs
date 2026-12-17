@@ -127,6 +127,7 @@ test("concurrency is bounded and shutdown aborts active handlers", async () => {
   await worker.stop();
   assert.equal(maximum, 1);
   assert.equal(aborted, 1);
+  assert.equal(store.calls.some(call => call[0] === "finish"), false);
   assert.equal(worker.isRunning, false);
 });
 
