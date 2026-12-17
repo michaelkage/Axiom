@@ -70,7 +70,7 @@ CREATE OR REPLACE FUNCTION axiom_append_worker_event(
  p_payload_digest CHAR(64),p_event_hash CHAR(64),p_signature BYTEA,p_key_id TEXT,
  p_occurred_at TIMESTAMPTZ,p_new_state TEXT
 ) RETURNS BIGINT
-SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $worker_event$
 DECLARE
  v_state TEXT; v_contract_hash CHAR(64); v_sequence BIGINT;
  v_current_attempt UUID; v_job_expiry TIMESTAMPTZ; v_lease RECORD; v_previous_hash CHAR(64);
@@ -113,7 +113,7 @@ BEGIN
   p_payload_digest,p_event_hash,p_signature,p_key_id,p_occurred_at,p_new_state
  );
 END;
-$;
+$worker_event$;
 
 CREATE OR REPLACE FUNCTION axiom_heartbeat_attempt(
  p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
