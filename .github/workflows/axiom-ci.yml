@@ -200,6 +200,10 @@ jobs:
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/0001_execution_runtime.sql
       - name: Run PostgreSQL migration regression tests
         run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/tests/0001_execution_runtime.sql
+      - name: Apply PostgreSQL cloud dispatch migration
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/0002_cloud_dispatch.sql
+      - name: Run cloud dispatch regression tests
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/postgres/tests/0002_cloud_dispatch.sql
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Run Rust tests
