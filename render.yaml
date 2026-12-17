@@ -6,7 +6,7 @@ services:
     region: oregon
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    dockerCommand: node /app/worker-host/cloud-api-server.cjs
+    dockerCommand: node /app/worker-host/cloud-api-entrypoint.cjs
     healthCheckPath: /health
     autoDeployTrigger: off
     envVars:
