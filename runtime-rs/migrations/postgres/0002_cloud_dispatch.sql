@@ -1,0 +1,108 @@
+-- Cloud dispatch and resumable attempt metadata for the PostgreSQL execution coordinator.
+-- Requires 0001_execution_runtime.sql and PostgreSQL 15+.
+BEGIN;
+CREATE TABLE IF NOT EXISTS axiom_job_attempts (
+ attempt_id UUID PRIMARY KEY, job_id UUID NOT NULL REFERENCES axiom_jobs(job_id),
+ attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+ worker_id TEXT NOT NULL CHECK (length(worker_id) BETWEEN 1 AND 128),
+ lease_id UUID NOT NULL UNIQUE, fencing_token BIGINT NOT NULL CHECK (fencing_token > 0),
+ status TEXT NOT NULL CHECK (status IN ('CLAIMED','PROVISIONING','RUNNING','EXECUTION_SUCCEEDED','EXECUTION_FAILED','CANCELLED','INTERRUPTED')),
+ started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+ finished_at TIMESTAMPTZ, exit_code INTEGER,
+ summary TEXT CHECK (summary IS NULL OR octet_length(summary) <= 8192),
+ workspace_uri TEXT CHECK (workspace_uri IS NULL OR octet_length(workspace_uri) <= 2048),
+ checkpoint_uri TEXT CHECK (checkpoint_uri IS NULL OR octet_length(checkpoint_uri) <= 2048),
+ UNIQUE (job_id, attempt_number), UNIQUE (job_id, attempt_id)
+);
+CREATE INDEX IF NOT EXISTS axiom_attempts_job_idx ON axiom_job_attempts (job_id, attempt_number DESC);
+CREATE INDEX IF NOT EXISTS axiom_attempts_worker_active_idx ON axiom_job_attempts (worker_id, heartbeat_at DESC) WHERE finished_at IS NULL;
+
+CREATE OR REPLACE FUNCTION axiom_claim_next_job(p_worker_id TEXT, p_lease_ttl_ms BIGINT)
+RETURNS TABLE (claimed_job_id UUID, attempt_id UUID, attempt_number INTEGER, contract_json JSONB, contract_hash CHAR(64), fencing_token BIGINT, lease_expires_at TIMESTAMPTZ)
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
+DECLARE
+ v_job_id UUID; v_attempt_id UUID; v_contract JSONB; v_contract_hash CHAR(64);
+ v_attempt_number INTEGER; v_lease_id UUID; v_fencing_token BIGINT; v_lease_expires_at TIMESTAMPTZ;
+BEGIN
+ IF p_worker_id IS NULL OR length(p_worker_id) NOT BETWEEN 1 AND 128 OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000 THEN
+  RAISE EXCEPTION 'invalid worker claim request';
+ END IF;
+ SELECT jobs.job_id, jobs.contract_json, jobs.contract_hash INTO v_job_id, v_contract, v_contract_hash
+ FROM axiom_jobs AS jobs
+ WHERE jobs.state IN ('ADMITTED','RETRY_WAIT')
+ AND (jobs.expires_at IS NULL OR jobs.expires_at > clock_timestamp())
+ AND NOT EXISTS (SELECT 1 FROM axiom_worker_leases AS lease WHERE lease.job_id=jobs.job_id AND lease.expires_at > clock_timestamp())
+ ORDER BY jobs.created_at ASC, jobs.job_id ASC
+ FOR UPDATE OF jobs SKIP LOCKED LIMIT 1;
+ IF NOT FOUND THEN RETURN; END IF;
+ SELECT COALESCE(MAX(attempts.attempt_number),0)+1 INTO v_attempt_number FROM axiom_job_attempts AS attempts WHERE attempts.job_id=v_job_id;
+ v_attempt_id := gen_random_uuid(); v_lease_id := gen_random_uuid();
+ SELECT lease.fencing_token, lease.expires_at INTO v_fencing_token, v_lease_expires_at
+ FROM axiom_acquire_lease(v_job_id,v_attempt_id,v_lease_id,p_worker_id,p_lease_ttl_ms) AS lease;
+ INSERT INTO axiom_job_attempts(attempt_id,job_id,attempt_number,worker_id,lease_id,fencing_token,status)
+ VALUES(v_attempt_id,v_job_id,v_attempt_number,p_worker_id,v_lease_id,v_fencing_token,'CLAIMED');
+ RETURN QUERY SELECT v_job_id,v_attempt_id,v_attempt_number,v_contract,v_contract_hash,v_fencing_token,v_lease_expires_at;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION axiom_heartbeat_attempt(
+ p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
+ p_lease_ttl_ms BIGINT,p_status TEXT DEFAULT 'RUNNING',p_workspace_uri TEXT DEFAULT NULL,p_checkpoint_uri TEXT DEFAULT NULL
+) RETURNS TIMESTAMPTZ
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
+DECLARE v_expires_at TIMESTAMPTZ;
+BEGIN
+ IF p_status NOT IN ('PROVISIONING','RUNNING')
+ OR (p_workspace_uri IS NOT NULL AND octet_length(p_workspace_uri)>2048)
+ OR (p_checkpoint_uri IS NOT NULL AND octet_length(p_checkpoint_uri)>2048) THEN
+  RAISE EXCEPTION 'invalid attempt heartbeat';
+ END IF;
+ SELECT lease.expires_at INTO v_expires_at FROM axiom_renew_lease(
+  p_job_id,p_attempt_id,p_lease_id,p_worker_id,p_fencing_token,p_lease_ttl_ms
+ ) AS lease;
+ UPDATE axiom_job_attempts SET status=p_status,heartbeat_at=clock_timestamp(),
+ workspace_uri=COALESCE(p_workspace_uri,workspace_uri),checkpoint_uri=COALESCE(p_checkpoint_uri,checkpoint_uri)
+ WHERE job_id=p_job_id AND attempt_id=p_attempt_id AND lease_id=p_lease_id
+ AND worker_id=p_worker_id AND fencing_token=p_fencing_token AND finished_at IS NULL;
+ IF NOT FOUND THEN RAISE EXCEPTION 'attempt is no longer active'; END IF;
+ RETURN v_expires_at;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION axiom_record_attempt_result(
+ p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
+ p_status TEXT,p_exit_code INTEGER,p_summary TEXT,p_checkpoint_uri TEXT DEFAULT NULL
+) RETURNS BOOLEAN
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
+DECLARE v_lease RECORD;
+BEGIN
+ IF p_status NOT IN ('EXECUTION_SUCCEEDED','EXECUTION_FAILED','CANCELLED','INTERRUPTED')
+ OR (p_summary IS NOT NULL AND octet_length(p_summary)>8192)
+ OR (p_checkpoint_uri IS NOT NULL AND octet_length(p_checkpoint_uri)>2048) THEN
+  RAISE EXCEPTION 'invalid attempt result';
+ END IF;
+ SELECT lease.* INTO v_lease FROM axiom_worker_leases AS lease WHERE lease.job_id=p_job_id FOR UPDATE;
+ IF NOT FOUND OR v_lease.attempt_id IS DISTINCT FROM p_attempt_id
+ OR v_lease.lease_id IS DISTINCT FROM p_lease_id OR v_lease.worker_id IS DISTINCT FROM p_worker_id
+ OR v_lease.fencing_token IS DISTINCT FROM p_fencing_token OR v_lease.expires_at<=clock_timestamp()
+ OR NOT EXISTS(SELECT 1 FROM axiom_jobs AS jobs WHERE jobs.job_id=p_job_id AND (jobs.expires_at IS NULL OR jobs.expires_at>clock_timestamp())) THEN
+  RAISE EXCEPTION 'lease lost; stale worker result rejected';
+ END IF;
+ UPDATE axiom_job_attempts SET status=p_status,finished_at=clock_timestamp(),heartbeat_at=clock_timestamp(),
+ exit_code=p_exit_code,summary=p_summary,checkpoint_uri=COALESCE(p_checkpoint_uri,checkpoint_uri)
+ WHERE job_id=p_job_id AND attempt_id=p_attempt_id AND lease_id=p_lease_id
+ AND worker_id=p_worker_id AND fencing_token=p_fencing_token AND finished_at IS NULL;
+ IF NOT FOUND THEN RAISE EXCEPTION 'attempt is already terminal or does not exist'; END IF;
+ RETURN TRUE;
+END;
+$$;
+
+REVOKE ALL ON axiom_job_attempts FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) FROM PUBLIC;
+GRANT SELECT ON axiom_job_attempts TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) TO axiom_runtime;
+COMMIT;
