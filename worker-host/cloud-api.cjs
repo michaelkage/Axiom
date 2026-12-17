@@ -80,7 +80,8 @@ function validateRepositoryUrl(value, allowedHosts) {
 
 function validateBranch(value) {
   if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(value) ||
-      value.includes("..") || value.endsWith("/") || value.endsWith(".lock") || value.includes("@{")) {
+      value === "@" || value.includes("..") || value.endsWith("/") || value.endsWith(".lock") || value.includes("@{") ||
+      value.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock"))) {
     throw Object.assign(new Error("A valid base branch is required."), { statusCode: 400 });
   }
   return value;
