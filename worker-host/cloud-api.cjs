@@ -150,6 +150,8 @@ function createCloudApi(options = {}) {
   const coordinator = options.coordinator || createCloudCoordinatorClient({ mode: "api", ...(options.coordinatorOptions || {}) });
   const rate = new Map();
   let server = null;
+  let reconcileTimer = null;
+  let reconciling = false;
 
   function authorize(req, res) {
     const origin = req.headers.origin;
@@ -231,6 +233,16 @@ function createCloudApi(options = {}) {
           server.once("error", reject);
           server.listen(port, host, resolve);
         });
+        const reconcile = async () => {
+          if (reconciling) return;
+          reconciling = true;
+          try { await coordinator.call("job.reconcile", { limit: 20 }); }
+          catch { /* Recovery is retried on the next bounded scheduler tick. */ }
+          finally { reconciling = false; }
+        };
+        void reconcile();
+        reconcileTimer = setInterval(() => { void reconcile(); }, 5_000);
+        reconcileTimer.unref?.();
         return server.address();
       } catch (error) {
         server = null;
@@ -239,6 +251,8 @@ function createCloudApi(options = {}) {
       }
     },
     async stop() {
+      if (reconcileTimer) clearInterval(reconcileTimer);
+      reconcileTimer = null;
       if (server) await new Promise(resolve => server.close(resolve));
       server = null;
       await coordinator.close();
