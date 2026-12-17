@@ -88,7 +88,7 @@ BEGIN
  WHERE status IN ('leased','running','reviewing') AND lease_expires_at < now();
  SELECT j.* INTO v_job FROM axiom_cloud.jobs j JOIN axiom_cloud.runs r ON r.id = j.run_id
  WHERE j.status = 'queued' AND r.status = 'active' AND r.stop_requested = false AND j.attempt_count < j.max_attempts
- ORDER BY j.priority ASC, j.created_at ASC FOR UPDATE OF j SKIP LOCKED LIMIT 1;
+ ORDER BY j.priority ASC, j.created_at ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED;
  IF NOT FOUND THEN RETURN; END IF;
  UPDATE axiom_cloud.jobs SET status = 'leased', lease_owner = p_worker_id, lease_token = v_token,
  lease_expires_at = now() + make_interval(secs => p_lease_seconds), heartbeat_at = now(),
