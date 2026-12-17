@@ -117,16 +117,18 @@ function createRustRuntimeClient({
 
     stopping = false;
     stdoutBuffer = "";
+    const childEnvironment = {};
+    for (const name of ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "LANG", "LC_ALL"]) {
+      if (typeof process.env[name] === "string") childEnvironment[name] = process.env[name];
+    }
+    childEnvironment.AXIOM_RUNTIME_DB_PATH = path.join(dataRoot, "jobs.sqlite3");
+    childEnvironment.AXIOM_RUNTIME_SIGNING_KEY_HEX = signingKey;
     const processHandle = spawnImpl(executable, ["serve", "--stdio"], {
       cwd: dataRoot,
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        AXIOM_RUNTIME_DB_PATH: path.join(dataRoot, "jobs.sqlite3"),
-        AXIOM_RUNTIME_SIGNING_KEY_HEX: signingKey
-      }
+      env: childEnvironment
     });
     child = processHandle;
     processHandle.stdout.on("data", consumeStdout);
