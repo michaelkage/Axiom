@@ -331,7 +331,10 @@ impl PostgresCoordinator {
             }
 
             let max_attempts = contract_json.get("max_attempts").and_then(Value::as_u64).unwrap_or(3);
-            let database_now_ms: i64 = transaction.query_one(\n                "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint",\n                &[],\n            )?.get(0);
+            let database_now_ms: i64 = transaction.query_one(
+                "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint",
+                &[],
+            )?.get(0);
             let retry_exhausted = u64::try_from(attempt_number).unwrap_or(u64::MAX) >= max_attempts;
             let previous: String = transaction.query_one(
                 "SELECT event_hash FROM axiom_job_events WHERE job_id=$1 AND sequence=$2",
