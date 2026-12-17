@@ -1,0 +1,368 @@
+"use strict";
+
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const { createCloudCoordinatorClient } = require("./cloud-coordinator-client.cjs");
+const { createOpenCodeRunner } = require("./host.cjs");
+const { createRemoteWorkspace } = require("../desktop/remote-workspace-runner.cjs");
+
+const execFileAsync = promisify(execFile);
+const LEASE_TTL_MS = 30_000;
+const HEARTBEAT_MS = 10_000;
+const MAX_PATCH_BYTES = 8 * 1024 * 1024;
+const GIT_ENV_ALLOWLIST = ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SSH_AUTH_SOCK"];
+
+function redact(value) {
+  return String(value || "")
+    .replace(/(authorization\s*[:=]\s*bearer\s+)[^\s]+/gi, "$1[REDACTED]")
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|sbp_[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
+    .slice(0, 4000);
+}
+
+function validateWorkspaceRoot(env) {
+  if (env.AXIOM_CLOUD_WORKSPACE_DURABLE !== "1") {
+    throw new Error("Cloud worker requires an explicitly provisioned durable workspace disk.");
+  }
+  const root = env.AXIOM_CLOUD_WORKSPACE_ROOT;
+  if (typeof root !== "string" || !path.isAbsolute(root)) {
+    throw new Error("AXIOM_CLOUD_WORKSPACE_ROOT must be an absolute persistent-disk mount.");
+  }
+  const resolved = path.resolve(root);
+  if (resolved === path.parse(resolved).root) throw new Error("Cloud workspace root cannot be a filesystem root.");
+  return resolved;
+}
+
+function validateClaim(claim) {
+  const contract = claim?.contract;
+  if (!claim || !contract || !claim.lease || !claim.job_id || !claim.attempt_id) {
+    throw new Error("Coordinator returned an incomplete worker claim.");
+  }
+  if (contract.job_id !== claim.job_id || contract.schema_version !== 1 ||
+      contract.isolation?.allow_production_writes !== false ||
+      contract.isolation?.filesystem !== "git_worktree") {
+    throw new Error("Claimed job violates the cloud worker execution contract.");
+  }
+  const prompt = contract.desired_outcome?.prompt;
+  const branch = contract.labels?.branch;
+  if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 131072 ||
+      typeof branch !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(branch) ||
+      branch.includes("..") || branch.endsWith("/") || branch.endsWith(".lock")) {
+    throw new Error("Claimed job has an invalid prompt or branch.");
+  }
+  let repository;
+  try { repository = new URL(contract.target); } catch { throw new Error("Claimed repository target is invalid."); }
+  const allowedHosts = contract.isolation?.network?.allowlist;
+  if (repository.protocol !== "https:" || repository.username || repository.password ||
+      repository.search || repository.hash || !Array.isArray(allowedHosts) ||
+      !allowedHosts.includes(repository.hostname.toLowerCase()) ||
+      !/^\/[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}(?:\.git)?\/?$/.test(repository.pathname)) {
+    throw new Error("Claimed repository target is outside the immutable network allowlist.");
+  }
+  if (!Number.isSafeInteger(contract.budget?.max_wall_time_ms) ||
+      contract.budget.max_wall_time_ms < 1_000 ||
+      contract.budget.max_wall_time_ms > 3_600_000 ||
+      contract.budget.max_concurrent_children !== 1 ||
+      contract.budget.max_memory_bytes > 536_870_912) {
+    throw new Error("Claimed job exceeds the configured worker resource envelope.");
+  }
+  return {
+    prompt: prompt.trim(),
+    branch,
+    repositoryUrl: contract.target,
+    agent: contract.desired_outcome.agent || "build",
+    title: contract.description,
+    wallTimeMs: contract.budget.max_wall_time_ms,
+  };
+}
+
+async function git(directory, args, signal) {
+  const result = await execFileAsync("git", ["-C", directory, ...args], {
+    timeout: 120_000,
+    signal,
+    maxBuffer: 2 * 1024 * 1024,
+    windowsHide: true,
+    env: Object.fromEntries(GIT_ENV_ALLOWLIST
+      .filter(key => typeof process.env[key] === "string")
+      .map(key => [key, process.env[key]])
+      .concat([["GIT_TERMINAL_PROMPT", "0"], ["GCM_INTERACTIVE", "Never"]])),
+  });
+  return result.stdout.trim();
+}
+
+async function sealWorkspace(root, claim, workspacePath, baseCommit, execution) {
+  const patchRoot = path.join(root, "artifacts", claim.job_id, claim.attempt_id);
+  await fs.mkdir(patchRoot, { recursive: true, mode: 0o700 });
+  await git(workspacePath, ["add", "--all", "--"], undefined);
+  const namesBuffer = await execFileAsync("git", ["-C", workspacePath, "diff", "--cached", "--name-only", "-z", baseCommit, "--"], {
+    encoding: "buffer", maxBuffer: 2 * 1024 * 1024, windowsHide: true,
+    env: Object.fromEntries(GIT_ENV_ALLOWLIST.filter(key => typeof process.env[key] === "string").map(key => [key, process.env[key]])),
+  });
+  const changedPaths = namesBuffer.stdout.toString("utf8").split("\0").filter(Boolean);
+  const sensitive = changedPaths.filter(value =>
+    /(^|\/)(\.env(?:\.[^/]+)?|credentials?(?:\.[^/]*)?|secrets?(?:\.[^/]*)?|id_rsa|id_ed25519|\.npmrc|\.pypirc)(\/|$)|\.(?:pem|key|p12|pfx|tfstate)$/i.test(value)
+  );
+  if (sensitive.length) throw new Error("Patch sealing blocked secret-like paths: " + sensitive.slice(0, 5).join(", "));
+  const diff = await execFileAsync("git", ["-C", workspacePath, "diff", "--cached", "--binary", "--no-ext-diff", baseCommit, "--"], {
+    encoding: "buffer", maxBuffer: MAX_PATCH_BYTES + 1, windowsHide: true,
+    env: Object.fromEntries(GIT_ENV_ALLOWLIST.filter(key => typeof process.env[key] === "string").map(key => [key, process.env[key]])),
+  });
+  const patch = diff.stdout;
+  if (patch.length > MAX_PATCH_BYTES) throw new Error("Patch exceeds the 8 MiB artifact limit.");
+  const patchDigest = patch.length ? crypto.createHash("sha256").update(patch).digest("hex") : null;
+  const patchPath = patch.length ? path.join(patchRoot, "changes.patch") : null;
+  if (patchPath) await fs.writeFile(patchPath, patch, { mode: 0o600 });
+
+  const manifest = {
+    schema_version: 1,
+    job_id: claim.job_id,
+    attempt_id: claim.attempt_id,
+    attempt_number: claim.attempt_number,
+    base_commit: baseCommit,
+    completed_at: new Date().toISOString(),
+    exit_code: execution.exitCode,
+    summary: redact(execution.summary),
+    changed_paths: changedPaths.slice(0, 500),
+    patch_digest: patchDigest,
+    patch_bytes: patch.length,
+    patch_uri: patchPath ? "renderdisk://artifacts/" + claim.job_id + "/" + claim.attempt_id + "/changes.patch" : null,
+  };
+  const manifestBytes = Buffer.from(JSON.stringify(manifest));
+  const manifestDigest = crypto.createHash("sha256").update(manifestBytes).digest("hex");
+  const manifestPath = path.join(patchRoot, "manifest.json");
+  await fs.writeFile(manifestPath, manifestBytes, { mode: 0o600 });
+  return {
+    manifest,
+    manifestDigest,
+    manifestUri: "renderdisk://artifacts/" + claim.job_id + "/" + claim.attempt_id + "/manifest.json",
+    patchUri: manifest.patch_uri,
+  };
+}
+
+function createCloudWorker(options = {}) {
+  const env = options.env || process.env;
+  const workerId = options.workerId || env.AXIOM_WORKER_ID;
+  if (typeof workerId !== "string" || !workerId.trim() || Buffer.byteLength(workerId) > 128) {
+    throw new Error("AXIOM_WORKER_ID must match the dedicated PostgreSQL worker login.");
+  }
+  const workspaceRoot = validateWorkspaceRoot(env);
+  const omniRouteBase = env.OMNIROUTE_BASE_URL;
+  const omniRouteKey = env.OMNIROUTE_API_KEY;
+  if (typeof omniRouteBase !== "string" || typeof omniRouteKey !== "string" ||
+      !omniRouteKey.trim() || Buffer.byteLength(omniRouteKey) < 16) {
+    throw new Error("OMNIROUTE_BASE_URL and OMNIROUTE_API_KEY are required for cloud model execution.");
+  }
+  const gateway = new URL(omniRouteBase);
+  if (gateway.protocol !== "https:" || gateway.username || gateway.password) {
+    throw new Error("OmniRoute must be configured as HTTPS without embedded credentials.");
+  }
+  const model = env.AXIOM_CLOUD_OMNIROUTE_MODEL;
+  if (typeof model !== "string" || !/^[A-Za-z0-9._/-]{1,160}$/.test(model)) {
+    throw new Error("AXIOM_CLOUD_OMNIROUTE_MODEL must name an allowed OmniRoute model.");
+  }
+
+  const coordinator = options.coordinator || createCloudCoordinatorClient({ mode: "worker", workerId });
+  const runner = options.runWorker || createOpenCodeRunner({
+    model: "openai/" + model,
+    environment: { OPENAI_BASE_URL: omniRouteBase.replace(/\/$/, ""), OPENAI_API_KEY: omniRouteKey },
+  });
+  const onLog = options.onLog || (message => process.stderr.write(redact(message) + "\n"));
+  const pollMs = Math.max(1_000, Math.min(Number(options.pollMs || env.AXIOM_CLOUD_POLL_MS || 3_000), 30_000));
+  let stopping = false;
+  let activeController = null;
+  let activePromise = null;
+
+  async function heartbeatLoop(controller, leaseRef, workspaceUriRef, checkpointUriRef, provisioningRef, lostRef) {
+    let busy = false;
+    const timer = setInterval(async () => {
+      if (busy || stopping || controller.signal.aborted) return;
+      busy = true;
+      try {
+        const renewed = await coordinator.call("worker.heartbeat", {
+          lease: leaseRef.value,
+          lease_ttl_ms: LEASE_TTL_MS,
+          provisioning: provisioningRef.value,
+          workspace_uri: workspaceUriRef.value,
+          checkpoint_uri: checkpointUriRef.value,
+        });
+        leaseRef.value = renewed;
+      } catch (error) {
+        lostRef.value = true;
+        onLog("Worker lease renewal failed; terminating the active execution.");
+        controller.abort();
+      } finally {
+        busy = false;
+      }
+    }, HEARTBEAT_MS);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
+
+  async function processClaim(claim) {
+    const task = validateClaim(claim);
+    const controller = new AbortController();
+    activeController = controller;
+    const leaseRef = { value: claim.lease };
+    const workspaceUri = "renderdisk://workspaces/" + claim.job_id + "/" + claim.attempt_id;
+    const workspaceUriRef = { value: workspaceUri };
+    const checkpointUriRef = { value: null };
+    const provisioningRef = { value: true };
+    const lostRef = { value: false };
+    let lifecycle = "ADMITTED";
+    let workspacePath = null;
+    let stopHeartbeat = () => {};
+    const heartbeatDeadline = setTimeout(() => controller.abort(), task.wallTimeMs);
+    heartbeatDeadline.unref?.();
+
+    const appendEvent = async (eventType, nextState, payload) => {
+      await coordinator.call("worker.event", {
+        lease: leaseRef.value,
+        event_type: eventType,
+        next_state: nextState,
+        payload,
+        occurred_at_ms: Date.now(),
+      });
+      lifecycle = nextState;
+    };
+
+    try {
+      stopHeartbeat = await heartbeatLoop(controller, leaseRef, workspaceUriRef, checkpointUriRef, provisioningRef, lostRef);
+      await appendEvent("WORKER_SANDBOX_STARTED", "SANDBOX_CREATING", {
+        attempt_number: claim.attempt_number,
+        repository_host: new URL(task.repositoryUrl).hostname,
+        branch: task.branch,
+      });
+      await coordinator.call("worker.heartbeat", {
+        lease: leaseRef.value,
+        lease_ttl_ms: LEASE_TTL_MS,
+        provisioning: true,
+        workspace_uri: workspaceUri,
+      });
+
+      const directoryName = claim.job_id + "-" + claim.attempt_id;
+      workspacePath = path.join(workspaceRoot, directoryName);
+      if (path.dirname(workspacePath) !== workspaceRoot) throw new Error("Workspace path escaped its managed root.");
+      const workspace = await createRemoteWorkspace({
+        mode: "temporary-full",
+        repositoryUrl: task.repositoryUrl,
+        branch: task.branch,
+        paths: [],
+      }, {
+        temporaryRoot: workspaceRoot,
+        workspacePath,
+        signal: controller.signal,
+        environmentAllowlist: GIT_ENV_ALLOWLIST,
+      });
+      const baseCommit = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal);
+      provisioningRef.value = false;
+      await coordinator.call("worker.heartbeat", {
+        lease: leaseRef.value,
+        lease_ttl_ms: LEASE_TTL_MS,
+        provisioning: false,
+        workspace_uri: workspaceUri,
+      });
+      await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
+        base_commit: baseCommit,
+        repository_host: new URL(task.repositoryUrl).hostname,
+        branch: task.branch,
+      });
+
+      const execution = await runner({
+        id: claim.job_id,
+        taskId: claim.contract.desired_outcome.task_id || claim.job_id,
+        title: task.title,
+        prompt: task.prompt,
+        agent: task.agent,
+        repositoryUrl: task.repositoryUrl,
+        branch: task.branch,
+      }, workspace.workspacePath, onLog, controller.signal);
+      if (controller.signal.aborted || lostRef.value) throw Object.assign(new Error("Worker execution was interrupted."), { name: "AbortError" });
+
+      const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution);
+      checkpointUriRef.value = sealed.manifestUri;
+      await coordinator.call("worker.heartbeat", {
+        lease: leaseRef.value,
+        lease_ttl_ms: LEASE_TTL_MS,
+        provisioning: false,
+        workspace_uri: workspaceUri,
+        checkpoint_uri: sealed.manifestUri,
+      });
+      await appendEvent("WORKER_OUTPUT_SEALED", "OUTPUT_SEALED", {
+        artifact_uri: sealed.manifestUri,
+        artifact_digest: sealed.manifestDigest,
+        patch_uri: sealed.patchUri,
+        patch_digest: sealed.manifest.patch_digest,
+        patch_bytes: sealed.manifest.patch_bytes,
+        base_commit: baseCommit,
+      });
+      await coordinator.call("worker.result", {
+        lease: leaseRef.value,
+        status: "EXECUTION_SUCCEEDED",
+        exit_code: execution.exitCode,
+        summary: redact(execution.summary),
+        checkpoint_uri: sealed.manifestUri,
+      });
+      onLog("Execution attempt sealed. Independent verification is still pending.");
+    } catch (error) {
+      if (lostRef.value || controller.signal.aborted || stopping || error?.name === "AbortError") {
+        onLog("Attempt interrupted; durable lease recovery will handle the unfinished attempt.");
+      } else {
+        onLog("Execution attempt failed: " + redact(error?.message || error));
+        try {
+          await coordinator.call("worker.result", {
+            lease: leaseRef.value,
+            status: "EXECUTION_FAILED",
+            exit_code: Number.isInteger(error?.code) ? error.code : 1,
+            summary: redact(error?.message || error),
+            checkpoint_uri: workspaceUri,
+          });
+        } catch {
+          onLog("Attempt failure could not be recorded; lease expiry recovery remains authoritative.");
+        }
+      }
+    } finally {
+      clearTimeout(heartbeatDeadline);
+      stopHeartbeat();
+      if (activeController === controller) activeController = null;
+      if (workspacePath) onLog("Retained workspace on durable worker disk: " + workspaceUri);
+    }
+  }
+
+  async function start() {
+    if (activePromise) throw new Error("Cloud worker is already running.");
+    await fs.mkdir(workspaceRoot, { recursive: true, mode: 0o700 });
+    const rootStat = await fs.lstat(workspaceRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Durable workspace root must be a real directory.");
+    await coordinator.start();
+    stopping = false;
+    activePromise = (async () => {
+      while (!stopping) {
+        try {
+          const claim = await coordinator.call("worker.claim", { lease_ttl_ms: LEASE_TTL_MS });
+          if (claim) await processClaim(claim);
+        } catch (error) {
+          if (stopping) break;
+          onLog("Cloud worker poll failed: " + redact(error?.message || error));
+        }
+        if (stopping) break;
+        const jitter = Math.floor(Math.random() * Math.max(250, pollMs / 3));
+        await new Promise(resolve => setTimeout(resolve, pollMs + jitter));
+      }
+    })();
+    return { workerId, workspaceRoot };
+  }
+
+  async function stop() {
+    stopping = true;
+    activeController?.abort();
+    if (activePromise) await activePromise;
+    activePromise = null;
+    await coordinator.close();
+  }
+
+  return { start, stop, workerId, workspaceRoot };
+}
+
+module.exports = { createCloudWorker, validateClaim, validateWorkspaceRoot, sealWorkspace, LEASE_TTL_MS, HEARTBEAT_MS };
