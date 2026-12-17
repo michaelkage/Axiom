@@ -116,13 +116,60 @@ function createNeonExecutionStore(options = {}) {
       return result.rows[0];
     },
 
+    async pauseRun(runId, ownerId) {
+      return transaction(async client => {
+        const result = await client.query(
+          "UPDATE axiom_cloud.runs SET status='paused',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='active' AND stop_requested=false RETURNING id",
+          [runId, ownerId]
+        );
+        if (result.rowCount !== 1) return false;
+        await client.query(
+          "INSERT INTO axiom_cloud.run_events(run_id,event_id,event_type,payload) VALUES ($1,$2,'run.paused','{}'::jsonb)",
+          [runId, crypto.randomUUID()]
+        );
+        return true;
+      });
+    },
+
+    async resumeRun(runId, ownerId) {
+      return transaction(async client => {
+        const result = await client.query(
+          "UPDATE axiom_cloud.runs SET status='active',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false RETURNING id",
+          [runId, ownerId]
+        );
+        if (result.rowCount !== 1) return false;
+        await client.query(
+          "INSERT INTO axiom_cloud.run_events(run_id,event_id,event_type,payload) VALUES ($1,$2,'run.resumed','{}'::jsonb)",
+          [runId, crypto.randomUUID()]
+        );
+        return true;
+      });
+    },
+
     async requestStop(runId, ownerId) {
-      const result = await pool.query(
-        "UPDATE axiom_cloud.runs SET stop_requested=true,status='cancelled',updated_at=now(),completed_at=now() WHERE id=$1 AND owner_id=$2 AND status NOT IN ('completed','failed','cancelled') RETURNING id",
-        [runId, ownerId]
-      );
-      if (result.rowCount) await this.appendEvent(runId, "run.stop_requested", {});
-      return result.rowCount === 1;
+      return transaction(async client => {
+        const result = await client.query(
+          "UPDATE axiom_cloud.runs SET stop_requested=true,status='cancelled',updated_at=now(),completed_at=now() WHERE id=$1 AND owner_id=$2 AND status NOT IN ('completed','failed','cancelled') RETURNING id",
+          [runId, ownerId]
+        );
+        if (result.rowCount !== 1) return false;
+
+        // Cancel attempts before clearing job lease tokens: this preserves an auditable
+        // terminal attempt record while immediately fencing every in-flight worker.
+        await client.query(
+          "UPDATE axiom_cloud.job_attempts a SET status='cancelled',finished_at=now(),error=jsonb_build_object('code','run_cancelled','message','Run was stopped by its owner') FROM axiom_cloud.jobs j WHERE a.job_id=j.id AND j.run_id=$1 AND j.status IN ('leased','running','reviewing') AND a.lease_token=j.lease_token AND a.status='running'",
+          [runId]
+        );
+        await client.query(
+          "UPDATE axiom_cloud.jobs SET status='cancelled',finished_at=now(),updated_at=now(),lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error=jsonb_build_object('code','run_cancelled','message','Run was stopped by its owner') WHERE run_id=$1 AND status IN ('queued','leased','running','reviewing')",
+          [runId]
+        );
+        await client.query(
+          "INSERT INTO axiom_cloud.run_events(run_id,event_id,event_type,payload) VALUES ($1,$2,'run.stop_requested','{}'::jsonb)",
+          [runId, crypto.randomUUID()]
+        );
+        return true;
+      });
     },
 
     async close() {
