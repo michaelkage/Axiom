@@ -39,7 +39,6 @@ pub enum AttemptResultStatus {
     ExecutionSucceeded,
     ExecutionFailed,
     Cancelled,
-    Interrupted,
 }
 
 impl AttemptResultStatus {
@@ -48,7 +47,6 @@ impl AttemptResultStatus {
             Self::ExecutionSucceeded => "EXECUTION_SUCCEEDED",
             Self::ExecutionFailed => "EXECUTION_FAILED",
             Self::Cancelled => "CANCELLED",
-            Self::Interrupted => "INTERRUPTED",
         }
     }
 }
