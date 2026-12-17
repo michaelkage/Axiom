@@ -140,6 +140,111 @@ impl PostgresCoordinator {
         snapshot_for_tenant(&mut client, contract.job_id, &contract.tenant_id)
     }
 
+    /// Advances a server-authorized contract through the admission states.
+    /// Callers must complete tenant, repository, network and resource policy
+    /// checks before invoking this trusted API-only operation.
+    pub fn admit_job(&self, tenant_id: &str, job_id: Uuid, occurred_at_ms: i64) -> RuntimeResult<JobSnapshot> {
+        if tenant_id.is_empty() || tenant_id.len() > 128 {
+            return Err(RuntimeError::InvalidContract("invalid tenant scope".into()));
+        }
+        self.verify_ledger(tenant_id, job_id)?;
+        let mut client = self.client.lock()
+            .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
+        let mut transaction = client.transaction()?;
+        let row = transaction.query_opt(
+            "SELECT contract_json,contract_hash,state,sequence FROM axiom_jobs \
+             WHERE job_id=$1 AND tenant_id=$2 FOR UPDATE",
+            &[&job_id,&tenant_id],
+        )?.ok_or(RuntimeError::JobNotFound)?;
+        let contract_json: Value = row.get(0);
+        let contract_hash: String = row.get::<_,String>(1).trim().to_owned();
+        let mut state = parse_job_state(&row.get::<_,String>(2))?;
+        let mut sequence: i64 = row.get(3);
+        let contract: JobContract = serde_json::from_value(contract_json)?;
+        if contract.tenant_id != tenant_id || contract.job_id != job_id || contract.digest()? != contract_hash {
+            return Err(RuntimeError::Integrity("admission contract identity or digest mismatch".into()));
+        }
+
+        loop {
+            let (next_state,event_type,payload) = match state {
+                JobState::Received => (
+                    JobState::Validating,
+                    "JOB_VALIDATION_STARTED",
+                    json!({"policy_version":"axiom-cloud-admission-v1"}),
+                ),
+                JobState::Validating => (
+                    JobState::Queued,
+                    "JOB_VALIDATED",
+                    json!({"contract_hash":contract_hash}),
+                ),
+                JobState::Queued => (
+                    JobState::Admitted,
+                    "JOB_ADMITTED",
+                    json!({"dispatch":"database-worker-queue"}),
+                ),
+                JobState::Admitted => break,
+                _ => return Err(RuntimeError::InvalidTransition {
+                    from: state.as_str().into(),
+                    to: "ADMITTED".into(),
+                }),
+            };
+            let previous_hash: Option<String> = if sequence == 0 {
+                None
+            } else {
+                let previous: String = transaction.query_one(
+                    "SELECT event_hash FROM axiom_job_events WHERE job_id=$1 AND sequence=$2",
+                    &[&job_id,&sequence],
+                )?.get(0);
+                Some(previous.trim().to_owned())
+            };
+            let payload_bytes = serde_json::to_vec(&payload)?;
+            let next_sequence = sequence.checked_add(1)
+                .ok_or_else(|| RuntimeError::Integrity("job event sequence exhausted".into()))?;
+            let event_id = Uuid::new_v4();
+            let event = sign_event(
+                &self.signing_key,
+                &event_id.to_string(),
+                &job_id.to_string(),
+                u64::try_from(next_sequence)
+                    .map_err(|_| RuntimeError::Integrity("invalid next event sequence".into()))?,
+                event_type,
+                occurred_at_ms,
+                "axiom-admission-service",
+                &contract_hash,
+                previous_hash.clone(),
+                &payload_bytes,
+            )?;
+            let signature = hex::decode(&event.signature)
+                .map_err(|_| RuntimeError::Integrity("generated ledger signature is invalid".into()))?;
+            let payload_json = Json(payload);
+            let occurred_at = system_time_from_millis(occurred_at_ms)?;
+            transaction.query_one(
+                "SELECT axiom_append_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+                &[
+                    &job_id,
+                    &event_id,
+                    &event_type,
+                    &"axiom-admission-service",
+                    &Option::<Uuid>::None,
+                    &contract_hash,
+                    &previous_hash,
+                    &payload_json,
+                    &payload_bytes,
+                    &event.payload_digest,
+                    &event.event_hash,
+                    &signature,
+                    &self.key_id,
+                    &occurred_at,
+                    &next_state.as_str(),
+                ],
+            )?;
+            sequence = next_sequence;
+            state = next_state;
+        }
+        transaction.commit()?;
+        snapshot_for_tenant(&mut client,job_id,tenant_id)
+    }
+
     pub fn get(&self, tenant_id: &str, job_id: Uuid) -> RuntimeResult<Option<JobSnapshot>> {
         if tenant_id.is_empty() || tenant_id.len() > 128 {
             return Err(RuntimeError::InvalidContract("invalid tenant scope".into()));
