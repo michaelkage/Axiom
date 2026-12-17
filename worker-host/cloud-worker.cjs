@@ -63,6 +63,10 @@ function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = nul
   let repository;
   try { repository = new URL(contract.target); } catch { throw new Error("Claimed repository target is invalid."); }
   const allowedHosts = contract.isolation?.network?.allowlist;
+  if (!Array.isArray(allowedHosts) || allowedHosts.length < 2 || allowedHosts.length > 64 ||
+      allowedHosts.some(host => typeof host !== "string" || !/^(?:[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)$/.test(host) || host.includes(".."))) {
+    throw new Error("Claimed network policy contains invalid exact host entries.");
+  }
   if (repository.protocol !== "https:" || repository.username || repository.password ||
       repository.search || repository.hash || !Array.isArray(allowedHosts) ||
       !allowedHosts.includes(repository.hostname.toLowerCase()) ||
