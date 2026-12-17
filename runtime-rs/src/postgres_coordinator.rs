@@ -152,13 +152,15 @@ impl PostgresCoordinator {
             .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
         let mut transaction = client.transaction()?;
         let row = transaction.query_opt(
-            "SELECT contract_json,contract_hash,state,sequence FROM axiom_lock_job_for_update($1,$2)",
+            "SELECT contract_json,contract_hash,state,sequence,job_expired FROM axiom_lock_job_for_update($1,$2)",
             &[&job_id,&tenant_id],
         )?.ok_or(RuntimeError::JobNotFound)?;
         let contract_json: Value = row.get(0);
         let contract_hash: String = row.get::<_,String>(1).trim().to_owned();
         let mut state = parse_job_state(&row.get::<_,String>(2))?;
         let mut sequence: i64 = row.get(3);
+        let job_expired: bool = row.get(4);
+        if job_expired { return Err(RuntimeError::InvalidContract("job expired before admission".into())); }
         let contract: JobContract = serde_json::from_value(contract_json)?;
         if contract.tenant_id != tenant_id || contract.job_id != job_id || contract.digest()? != contract_hash {
             return Err(RuntimeError::Integrity("admission contract identity or digest mismatch".into()));
