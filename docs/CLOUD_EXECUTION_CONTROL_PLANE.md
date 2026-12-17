@@ -15,7 +15,7 @@ Axiom's desktop, PWA and mobile clients are control surfaces. Closing a client d
 
 ## Implemented control-plane slice
 
-### PostgreSQL migration 0002
+### PostgreSQL migration 0003 — reviewer decision boundary\n\nThe migration introduces a distinct non-login `axiom_reviewer` capability role and an append-only `axiom_review_decisions` table. Review decisions are recorded only through a SECURITY DEFINER function that binds the reviewer identity to PostgreSQL `session_user`, rejects self-review against the execution worker identity, requires a terminal successful attempt and a matching `WORKER_OUTPUT_SEALED` artifact digest, enforces bounded structured findings, and supports idempotent request IDs. Reviewer and worker roles receive no direct table access; workers cannot invoke the decision function. Recording a decision does not transition a job, approve a commit, or grant deployment authority. The separate reviewer process, OmniRoute review invocation, verified rubric/criteria evaluation, and coordinator-driven repair/approval state transitions are not implemented yet.\n\n### PostgreSQL migration 0002
 
 The migration adds durable per-job attempt history, atomic dispatch with FOR UPDATE SKIP LOCKED, one active attempt per worker, database-clock leases, monotonically increasing fencing tokens, heartbeat/checkpoint metadata and stale-result rejection.
 
@@ -60,12 +60,12 @@ Keep the API stateless and the worker single-concurrency. Do not add an in-memor
 - Workers cannot read tenant tables directly, append arbitrary ledger events, self-verify, approve, commit, push or deploy.
 - Repository targets are HTTPS-only and exact-host allowlisted. The worker revalidates the immutable contract before cloning.
 - Model and Git HTTP traffic uses the policy proxy. Direct egress is not yet OS-enforced; a verified sandbox/egress wrapper is a deployment blocker.
-- Authenticated cursor-based event replay and artifact downloads are available. Artifact downloads require a verified event chain, exact job/attempt object-key binding, manifest-to-event consistency, bucket-pinned reads, digest and byte-length verification, and separate read-only API storage credentials. No reviewer/coder loop, proof verifier, approval UI, SSE streaming, cancellation API, production promotion or cross-device workspace restoration is complete. Shared immutable artifact upload and bounded retrieval are implemented; retention/garbage collection remains incomplete.
+- Authenticated cursor-based event replay and artifact downloads are available. Artifact downloads require a verified event chain, exact job/attempt object-key binding, manifest-to-event consistency, bucket-pinned reads, digest and byte-length verification, and separate read-only API storage credentials. The reviewer database identity and immutable decision persistence boundary are implemented, but the reviewer service, independent OmniRoute invocation, proof verifier, coder/reviewer loop, approval UI, SSE streaming, cancellation API, production promotion and cross-device workspace restoration are not complete. Shared immutable artifact upload and bounded retrieval are implemented; retention/garbage collection remains incomplete.
 - Logs and summaries are bounded and redacted. Secrets must not be put into events, manifests, workspace paths or model prompts.
 
 ## Validation and rollout
 
-1. Apply migrations 0001 and 0002 and run both SQL regression scripts on disposable PostgreSQL 15+.
+1. Apply migrations 0001, 0002 and 0003 and run all three SQL regression scripts on disposable PostgreSQL 15+.
 2. Run cargo fmt, cargo test and Clippy; run worker-host tests and desktop remote-workspace tests.
 3. Provision separate API and worker database logins. Grant the worker login membership in axiom_worker only; do not reuse the API login.
 4. Build and deploy the coordinator binary with the Node API and worker services. Configure OmniRoute HTTPS credentials, exact allowed hosts, tenant/API token and the attached worker disk.
