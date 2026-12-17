@@ -172,10 +172,48 @@ async function restoreTrustedGitConfig(workspacePath, originalConfig) {
   }
 }
 
+async function restoreTrustedGitConfig(workspacePath, originalConfig) {
+  const gitDirectory = path.join(workspacePath, ".git");
+  const gitStat = await fs.lstat(gitDirectory);
+  if (!gitStat.isDirectory() || gitStat.isSymbolicLink()) throw new Error("Workspace Git metadata directory was replaced.");
+  if (await fs.realpath(gitDirectory) !== gitDirectory) throw new Error("Workspace Git metadata directory traverses a symbolic link.");
+  if (!Buffer.isBuffer(originalConfig) || originalConfig.length > 64 * 1024) throw new Error("Trusted Git configuration snapshot is invalid.");
+  const destination = path.join(gitDirectory, "config");
+  const temporary = path.join(gitDirectory, ".axiom-config-" + crypto.randomUUID());
+  const handle = await fs.open(temporary, "wx", 0o600);
+  try {
+    await handle.writeFile(originalConfig);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await fs.rename(temporary, destination);
+    await syncDirectory(gitDirectory);
+  } catch (error) {
+    await fs.unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
+const SECRET_CONTENT_PATTERNS = [
+  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bsk-[A-Za-z0-9_-]{24,}\b/,
+  /\b(?:xox[baprs]-)[A-Za-z0-9-]{20,}\b/,
+  /\bsk_live_[A-Za-z0-9]{16,}\b/,
+  /\bBearer\s+[A-Za-z0-9._~+\/-]{24,}/i,
+];
+
 async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, gitHome, originalGitConfig) {
   const patchRoot = path.join(root, "artifacts", claim.job_id, claim.attempt_id);
   await fs.mkdir(patchRoot, { recursive: true, mode: 0o700 });
+  await restoreTrustedGitConfig(workspacePath, originalGitConfig);
   await git(workspacePath, ["add", "--all", "--"], undefined, gitHome);
+  const headCommitResult = await git(workspacePath, ["rev-parse", "HEAD"], undefined, gitHome);
+  const headCommit = String(headCommitResult.stdout || "").trim();
   const namesBuffer = await execFileAsync("git", ["-C", workspacePath, "diff", "--cached", "--name-only", "-z", baseCommit, "--"], {
     encoding: "buffer", maxBuffer: 2 * 1024 * 1024, windowsHide: true,
     env: gitEnvironment(gitHome),
@@ -191,6 +229,10 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, 
   });
   const patch = diff.stdout;
   if (patch.length > MAX_PATCH_BYTES) throw new Error("Patch exceeds the 8 MiB artifact limit.");
+  const patchText = patch.toString("utf8");
+  if (SECRET_CONTENT_PATTERNS.some(pattern => pattern.test(patchText))) {
+    throw new Error("Execution patch contains a high-confidence credential pattern and was not sealed.");
+  }
   const patchDigest = patch.length ? crypto.createHash("sha256").update(patch).digest("hex") : null;
   const patchPath = patch.length ? path.join(patchRoot, "changes.patch") : null;
   if (patchPath) await writeDurableFile(patchPath, patch);
@@ -201,6 +243,7 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, 
     attempt_id: claim.attempt_id,
     attempt_number: claim.attempt_number,
     base_commit: baseCommit,
+    head_commit: headCommit,
     completed_at: new Date().toISOString(),
     exit_code: execution.exitCode,
     summary: redact(execution.summary),
@@ -370,7 +413,8 @@ function createCloudWorker(options = {}) {
         environmentAllowlist: GIT_ENV_ALLOWLIST,
         env: gitEnvironment(gitHome, proxyEnvironment),
       });
-      const baseCommit = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal, gitHome);
+      const baseCommitResult = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal, gitHome);
+      const baseCommit = String(baseCommitResult.stdout || "").trim();
       const gitConfigPath = path.join(workspace.workspacePath, ".git", "config");
       const originalGitConfig = await fs.readFile(gitConfigPath);
       if (originalGitConfig.length > 64 * 1024) throw new Error("Cloned repository Git configuration exceeds the safety limit.");
