@@ -8,7 +8,7 @@ const { validateClaim, validateWorkspaceRoot, createCloudWorker } = require("./c
 
 const env = {
   AXIOM_CLOUD_TENANT_ID: "tenant-a",
-  AXIOM_CLOUD_ALLOWED_GIT_HOSTS: "github.com",
+  AXIOM_CLOUD_ALLOWED_NETWORK_HOSTS: "github.com",
   OMNIROUTE_BASE_URL: "https://models.example/v1",
   OMNIROUTE_API_KEY: "m".repeat(32),
   AXIOM_CLOUD_OMNIROUTE_MODEL: "gpt-6-coding",
