@@ -289,6 +289,7 @@ function createCloudApi(options = {}) {
         if (sealedEvent.artifact_uri !== manifestUri || !/^[a-f0-9]{64}$/i.test(String(sealedEvent.artifact_digest))) throw new Error("Manifest reference failed job/attempt binding.");
         const artifactStore = configuredArtifactStore || createS3ArtifactStore({ endpoint: env.AXIOM_ARTIFACT_S3_ENDPOINT, bucket: env.AXIOM_ARTIFACT_S3_BUCKET, region: env.AXIOM_ARTIFACT_S3_REGION, accessKeyId: env.AXIOM_ARTIFACT_S3_READ_ACCESS_KEY_ID, secretAccessKey: env.AXIOM_ARTIFACT_S3_READ_SECRET_ACCESS_KEY });
         const manifestResult = await artifactStore.get(manifestUri, sealedEvent.artifact_digest, 512 * 1024);
+        if (!Buffer.isBuffer(manifestResult.bytes) || manifestResult.bytes.length > 512 * 1024 || manifestResult.digest !== sealedEvent.artifact_digest || crypto.createHash("sha256").update(manifestResult.bytes).digest("hex") !== sealedEvent.artifact_digest) throw new Error("Manifest download failed API-side integrity verification.");
         let manifest;
         try { manifest = JSON.parse(manifestResult.bytes.toString("utf8")); }
         catch { throw new Error("Manifest JSON is invalid."); }
@@ -296,7 +297,7 @@ function createCloudApi(options = {}) {
         if (kind === "manifest") return sendBinary(res, manifestResult.bytes, "application/json", "axiom-" + attemptId + "-manifest.json", manifestResult.digest);
         if (!sealedEvent.patch_uri || !sealedEvent.patch_digest || !Number.isSafeInteger(sealedEvent.patch_bytes) || sealedEvent.patch_bytes < 1 || sealedEvent.patch_bytes > 8 * 1024 * 1024 || sealedEvent.patch_uri !== patchUri || manifest.patch_uri !== patchUri) return send(res, 404, { error: "This attempt has no patch artifact." });
         const patchResult = await artifactStore.get(patchUri, sealedEvent.patch_digest, 8 * 1024 * 1024);
-        if (patchResult.sizeBytes !== sealedEvent.patch_bytes || manifest.patch_bytes !== patchResult.sizeBytes) throw new Error("Patch size does not match the sealed event.");
+        if (!Buffer.isBuffer(patchResult.bytes) || patchResult.sizeBytes !== sealedEvent.patch_bytes || patchResult.bytes.length !== sealedEvent.patch_bytes || manifest.patch_bytes !== patchResult.sizeBytes || patchResult.digest !== sealedEvent.patch_digest || crypto.createHash("sha256").update(patchResult.bytes).digest("hex") !== sealedEvent.patch_digest) throw new Error("Patch size or digest does not match the sealed event.");
         return sendBinary(res, patchResult.bytes, "application/vnd.axiom.git-patch", "axiom-" + attemptId + "-changes.patch", patchResult.digest);
       } catch (error) {
         const status = error.code === -32004 ? 404 : 503;
