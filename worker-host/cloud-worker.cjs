@@ -142,12 +142,13 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution) 
     completed_at: new Date().toISOString(),
     exit_code: execution.exitCode,
     summary: redact(execution.summary),
-    changed_paths: changedPaths.slice(0, 500),
+    changed_paths: changedPaths.slice(0, 500).map(value => value.slice(0, 512)),
     patch_digest: patchDigest,
     patch_bytes: patch.length,
     patch_uri: patchPath ? "renderdisk://artifacts/" + claim.job_id + "/" + claim.attempt_id + "/changes.patch" : null,
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest));
+  if (manifestBytes.length > 512 * 1024) throw new Error("Execution manifest exceeds the 512 KiB artifact limit.");
   const manifestDigest = crypto.createHash("sha256").update(manifestBytes).digest("hex");
   const manifestPath = path.join(patchRoot, "manifest.json");
   await fs.writeFile(manifestPath, manifestBytes, { mode: 0o600 });
