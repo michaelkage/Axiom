@@ -64,6 +64,13 @@ struct ClaimParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReserveTokensParams {
+    lease: Lease,
+    requested_tokens: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HeartbeatParams {
     lease: Lease,
     lease_ttl_ms: u64,
@@ -176,6 +183,11 @@ fn dispatch(
             let claim = coordinator.claim_next(worker, request.lease_ttl_ms).map_err(map_error)?;
             serde_json::to_value(claim).map_err(|_| (-32000, "could not encode worker claim"))
         }
+        "worker.reserve_tokens" if mode == Mode::Worker => {
+            let request: ReserveTokensParams = decode(params)?;
+            let allowed_tokens = coordinator.reserve_model_tokens(&request.lease,request.requested_tokens).map_err(map_error)?;
+            Ok(json!({ "allowed_tokens": allowed_tokens }))
+        }
         "worker.heartbeat" if mode == Mode::Worker => {
             let request: HeartbeatParams = decode(params)?;
             require_worker_lease(&request.lease, worker_id.ok_or((-32000, "worker identity is not configured"))?)?;
@@ -215,7 +227,7 @@ fn dispatch(
         "job.submit" | "job.get" | "job.admit" | "job.reconcile" | "job.verify_ledger" if mode == Mode::Worker => {
             Err((-32601, "method is unavailable to worker database identities"))
         }
-        "worker.claim" | "worker.heartbeat" | "worker.event" | "worker.result" if mode == Mode::Api => {
+        "worker.claim" | "worker.heartbeat" | "worker.event" | "worker.result" | "worker.reserve_tokens" if mode == Mode::Api => {
             Err((-32601, "worker methods are unavailable to API database identities"))
         }
         _ => Err((-32601, "method not found")),
