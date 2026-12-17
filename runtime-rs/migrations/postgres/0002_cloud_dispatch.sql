@@ -18,8 +18,9 @@ CREATE INDEX IF NOT EXISTS axiom_attempts_job_idx ON axiom_job_attempts (job_id,
 CREATE INDEX IF NOT EXISTS axiom_attempts_worker_active_idx ON axiom_job_attempts (worker_id, heartbeat_at DESC) WHERE finished_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS axiom_attempts_one_active_per_worker_idx ON axiom_job_attempts (worker_id) WHERE finished_at IS NULL;
 
-CREATE OR REPLACE FUNCTION axiom_claim_next_job(p_worker_id TEXT, p_lease_ttl_ms BIGINT)
-RETURNS TABLE (claimed_job_id UUID, attempt_id UUID, attempt_number INTEGER, contract_json JSONB, contract_hash CHAR(64), fencing_token BIGINT, lease_expires_at TIMESTAMPTZ)
+DROP FUNCTION IF EXISTS axiom_claim_next_job(TEXT, BIGINT);
+CREATE FUNCTION axiom_claim_next_job(p_worker_id TEXT, p_lease_ttl_ms BIGINT)
+RETURNS TABLE (claimed_job_id UUID, attempt_id UUID, lease_id UUID, attempt_number INTEGER, contract_json JSONB, contract_hash CHAR(64), fencing_token BIGINT, lease_expires_at TIMESTAMPTZ)
 SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
 DECLARE
  v_job_id UUID; v_attempt_id UUID; v_contract JSONB; v_contract_hash CHAR(64);
@@ -58,7 +59,7 @@ BEGIN
  WHERE job_id=v_job_id AND finished_at IS NULL;
  INSERT INTO axiom_job_attempts(attempt_id,job_id,attempt_number,worker_id,lease_id,fencing_token,status)
  VALUES(v_attempt_id,v_job_id,v_attempt_number,p_worker_id,v_lease_id,v_fencing_token,'CLAIMED');
- RETURN QUERY SELECT v_job_id,v_attempt_id,v_attempt_number,v_contract,v_contract_hash,v_fencing_token,v_lease_expires_at;
+ RETURN QUERY SELECT v_job_id,v_attempt_id,v_lease_id,v_attempt_number,v_contract,v_contract_hash,v_fencing_token,v_lease_expires_at;
 END;
 $$;
 
