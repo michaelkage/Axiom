@@ -219,6 +219,32 @@ function createCloudApi(options = {}) {
       }
     }
 
+    const eventsMatch = url.pathname.match(/^\/v1\/jobs\/([0-9a-f-]{36})\/events$/i);
+    if (req.method === "GET" && eventsMatch) {
+      const afterText = url.searchParams.get("after") || "0";
+      const limitText = url.searchParams.get("limit") || "100";
+      if (!/^(?:0|[1-9][0-9]{0,15})$/.test(afterText) || !/^(?:[1-9]|[1-9][0-9]|100)$/.test(limitText)) {
+        return send(res, 400, { error: "Event cursor or page limit is invalid." });
+      }
+      const afterSequence = Number(afterText);
+      const limit = Number(limitText);
+      if (!Number.isSafeInteger(afterSequence)) return send(res, 400, { error: "Event cursor is outside the safe integer range." });
+      try {
+        const events = await coordinator.call("job.events", {
+          tenant_id: tenantId,
+          job_id: eventsMatch[1],
+          after_sequence: afterSequence,
+          limit,
+        });
+        const nextAfterSequence = events.length ? events[events.length - 1].sequence : afterSequence;
+        return send(res, 200, { events, next_after_sequence: nextAfterSequence, has_more: events.length === limit });
+      } catch (error) {
+        return send(res, error.code === -32004 ? 404 : error.code === -32602 ? 400 : 503, {
+          error: error.code === -32013 ? "Job event integrity verification failed." : "Job event replay failed.",
+        });
+      }
+    }
+
     const match = url.pathname.match(/^\/v1\/jobs\/([0-9a-f-]{36})$/i);
     if (req.method === "GET" && match) {
       try {
