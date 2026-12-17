@@ -244,7 +244,7 @@ function createCloudApi(options = {}) {
           if (reconciling) return;
           reconciling = true;
           try { await coordinator.call("job.reconcile", { limit: 20 }); }
-          catch { /* Recovery is retried on the next bounded scheduler tick. */ }
+          catch (error) { process.stderr.write("Cloud recovery cycle failed: " + String(error.message || error).slice(0, 240) + "\\n"); }
           finally { reconciling = false; }
         };
         void reconcile();
