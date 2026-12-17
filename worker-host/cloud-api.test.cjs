@@ -8,7 +8,7 @@ const env = {
   AXIOM_CLOUD_API_TOKEN: "t".repeat(48),
   AXIOM_CLOUD_TENANT_ID: "axiom-primary-tenant",
   AXIOM_CLOUD_ALLOWED_ORIGINS: "https://axiom.example",
-  AXIOM_CLOUD_ALLOWED_GIT_HOSTS: "github.com,api.github.com",
+  AXIOM_CLOUD_ALLOWED_NETWORK_HOSTS: "github.com,api.github.com",
   OMNIROUTE_BASE_URL: "https://models.example/v1",
 };
 
