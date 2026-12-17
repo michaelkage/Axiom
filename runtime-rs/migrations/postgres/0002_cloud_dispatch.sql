@@ -27,7 +27,7 @@ DECLARE
  v_attempt_number INTEGER; v_lease_id UUID; v_fencing_token BIGINT; v_lease_expires_at TIMESTAMPTZ;
  v_existing_lease RECORD; v_stale_attempt RECORD;
 BEGIN
- IF p_worker_id IS NULL OR length(p_worker_id) NOT BETWEEN 1 AND 128 OR p_worker_id IS DISTINCT FROM session_user OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000 THEN
+ IF p_worker_id IS NULL OR length(p_worker_id) NOT BETWEEN 1 AND 128 OR (pg_has_role(session_user,'axiom_worker','member') AND p_worker_id IS DISTINCT FROM session_user) OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000 THEN
   RAISE EXCEPTION 'invalid worker claim request';
  END IF;
  FOR v_stale_attempt IN
@@ -89,7 +89,7 @@ BEGIN
  SELECT job.contract_hash,job.sequence,job.current_attempt_id,job.expires_at
  INTO v_contract_hash,v_sequence,v_current_attempt,v_job_expiry
  FROM axiom_jobs AS job WHERE job.job_id=p_job_id;
- IF p_worker_id IS DISTINCT FROM session_user OR NOT FOUND OR v_current_attempt IS DISTINCT FROM p_attempt_id
+ IF (pg_has_role(session_user,'axiom_worker','member') AND p_worker_id IS DISTINCT FROM session_user) OR NOT FOUND OR v_current_attempt IS DISTINCT FROM p_attempt_id
  OR (v_job_expiry IS NOT NULL AND v_job_expiry<=clock_timestamp()) THEN
   RAISE EXCEPTION 'job or attempt is no longer current';
  END IF;
@@ -122,7 +122,7 @@ DECLARE
  v_state TEXT; v_contract_hash CHAR(64); v_sequence BIGINT;
  v_current_attempt UUID; v_job_expiry TIMESTAMPTZ; v_lease RECORD; v_previous_hash CHAR(64);
 BEGIN
- IF p_worker_id IS DISTINCT FROM session_user
+ IF (pg_has_role(session_user,'axiom_worker','member') AND p_worker_id IS DISTINCT FROM session_user)
  OR p_new_state NOT IN ('SANDBOX_CREATING','EXECUTING','OUTPUT_SEALED')
  OR p_event_type IS NULL OR length(p_event_type) NOT BETWEEN 1 AND 128
  OR p_payload IS NULL OR p_payload_bytes IS NULL OR octet_length(p_payload_bytes)>65536 THEN
@@ -170,7 +170,7 @@ CREATE OR REPLACE FUNCTION axiom_heartbeat_attempt(
 SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
 DECLARE v_expires_at TIMESTAMPTZ;
 BEGIN
- IF p_worker_id IS DISTINCT FROM session_user OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000
+ IF (pg_has_role(session_user,'axiom_worker','member') AND p_worker_id IS DISTINCT FROM session_user) OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000
  OR p_status NOT IN ('PROVISIONING','RUNNING')
  OR (p_workspace_uri IS NOT NULL AND octet_length(p_workspace_uri)>2048)
  OR (p_checkpoint_uri IS NOT NULL AND octet_length(p_checkpoint_uri)>2048) THEN
@@ -196,7 +196,7 @@ SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
 DECLARE
  v_lease RECORD; v_job_state TEXT; v_current_attempt UUID; v_job_expiry TIMESTAMPTZ;
 BEGIN
- IF p_worker_id IS DISTINCT FROM session_user OR p_status NOT IN ('EXECUTION_SUCCEEDED','EXECUTION_FAILED','CANCELLED')
+ IF (pg_has_role(session_user,'axiom_worker','member') AND p_worker_id IS DISTINCT FROM session_user) OR p_status NOT IN ('EXECUTION_SUCCEEDED','EXECUTION_FAILED','CANCELLED')
  OR (p_summary IS NOT NULL AND octet_length(p_summary)>8192)
  OR (p_checkpoint_uri IS NOT NULL AND octet_length(p_checkpoint_uri)>2048) THEN
   RAISE EXCEPTION 'invalid attempt result';
