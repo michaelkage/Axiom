@@ -77,6 +77,40 @@ END;
 $$;
 
 
+
+CREATE OR REPLACE FUNCTION axiom_worker_event_context(
+ p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT
+) RETURNS TABLE(contract_hash CHAR(64),sequence BIGINT,previous_hash CHAR(64))
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $worker_context$
+DECLARE
+ v_contract_hash CHAR(64); v_sequence BIGINT; v_current_attempt UUID;
+ v_job_expiry TIMESTAMPTZ; v_lease RECORD; v_previous_hash CHAR(64);
+BEGIN
+ SELECT job.contract_hash,job.sequence,job.current_attempt_id,job.expires_at
+ INTO v_contract_hash,v_sequence,v_current_attempt,v_job_expiry
+ FROM axiom_jobs AS job WHERE job.job_id=p_job_id;
+ IF NOT FOUND OR v_current_attempt IS DISTINCT FROM p_attempt_id
+ OR (v_job_expiry IS NOT NULL AND v_job_expiry<=clock_timestamp()) THEN
+  RAISE EXCEPTION 'job or attempt is no longer current';
+ END IF;
+ SELECT lease.* INTO v_lease FROM axiom_worker_leases AS lease
+ WHERE lease.job_id=p_job_id;
+ IF NOT FOUND OR v_lease.attempt_id IS DISTINCT FROM p_attempt_id
+ OR v_lease.lease_id IS DISTINCT FROM p_lease_id
+ OR v_lease.worker_id IS DISTINCT FROM p_worker_id
+ OR v_lease.fencing_token IS DISTINCT FROM p_fencing_token
+ OR v_lease.expires_at<=clock_timestamp() THEN
+  RAISE EXCEPTION 'lease lost; worker event context denied';
+ END IF;
+ SELECT event.event_hash INTO v_previous_hash FROM axiom_job_events AS event
+ WHERE event.job_id=p_job_id AND event.sequence=v_sequence;
+ IF v_sequence>0 AND v_previous_hash IS NULL THEN
+  RAISE EXCEPTION 'job ledger predecessor is missing';
+ END IF;
+ RETURN QUERY SELECT v_contract_hash,v_sequence,v_previous_hash;
+END;
+$worker_context$;
+
 CREATE OR REPLACE FUNCTION axiom_append_worker_event(
  p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
  p_previous_hash CHAR(64),p_event_id UUID,p_event_type TEXT,p_payload JSONB,p_payload_bytes BYTEA,
@@ -204,12 +238,34 @@ $$;
 
 REVOKE ALL ON axiom_job_attempts FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_worker_event_context(UUID,UUID,UUID,TEXT,BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,CHAR,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) FROM PUBLIC;
 GRANT SELECT ON axiom_job_attempts TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_worker_event_context(UUID,UUID,UUID,TEXT,BIGINT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,CHAR,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) TO axiom_runtime;
+
+DO $worker_role$ BEGIN
+ CREATE ROLE axiom_worker NOLOGIN;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END; $worker_role$;
+DO $worker_role_check$ DECLARE v_login BOOLEAN; v_super BOOLEAN; v_create_role BOOLEAN; v_create_db BOOLEAN;
+BEGIN
+ SELECT rolcanlogin,rolsuper,rolcreaterole,rolcreatedb INTO v_login,v_super,v_create_role,v_create_db
+ FROM pg_roles WHERE rolname='axiom_worker';
+ IF v_login OR v_super OR v_create_role OR v_create_db THEN
+  RAISE EXCEPTION 'axiom_worker must remain a non-login, non-privileged capability role';
+ END IF;
+END; $worker_role_check$;
+GRANT USAGE ON SCHEMA public TO axiom_worker;
+REVOKE ALL ON axiom_jobs,axiom_job_events,axiom_worker_leases,axiom_job_attempts,axiom_artifacts,axiom_outbox,axiom_inbox FROM axiom_worker;
+GRANT EXECUTE ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) TO axiom_worker;
+GRANT EXECUTE ON FUNCTION axiom_worker_event_context(UUID,UUID,UUID,TEXT,BIGINT) TO axiom_worker;
+GRANT EXECUTE ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,CHAR,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) TO axiom_worker;
+GRANT EXECUTE ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) TO axiom_worker;
+GRANT EXECUTE ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) TO axiom_worker;
 COMMIT;
