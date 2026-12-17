@@ -65,6 +65,13 @@ test("cloud worker requires an explicitly declared durable disk", () => {
   assert.throws(() => validateWorkspaceRoot({ ...env, AXIOM_CLOUD_WORKSPACE_ROOT: "relative/path" }));
 });
 
+test("worker configuration refuses to start without a pinned OS sandbox and egress guard", () => {
+  assert.throws(() => createCloudWorker({
+    env,
+    coordinator: { async start() {}, async close() {}, async call() {} },
+  }), /verified Linux sandbox executor/);
+});
+
 test("worker configuration fails closed without OmniRoute and durable storage", () => {
   assert.throws(() => createCloudWorker({
     env: { ...env, OMNIROUTE_API_KEY: "" },
