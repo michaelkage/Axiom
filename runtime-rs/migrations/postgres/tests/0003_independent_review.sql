@@ -46,6 +46,15 @@ BEGIN
     END IF;
 
     BEGIN
+        PERFORM axiom_record_review_decision(gen_random_uuid(),v_request,v_job,v_attempt,
+            'review-test-tenant',session_user,'REJECTED',v_digest,'rubric-v1','review-model-v1',
+            'different payload under reused key','[]'::jsonb);
+        RAISE EXCEPTION 'request id reuse with a different envelope unexpectedly succeeded';
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM='request id reuse with a different envelope unexpectedly succeeded' THEN RAISE; END IF;
+    END;
+
+    BEGIN
         PERFORM axiom_record_review_decision(gen_random_uuid(),gen_random_uuid(),v_job,v_attempt,
             'review-test-tenant','worker-identity','APPROVED',v_digest,'rubric-v1','review-model-v1',
             'self review','[]'::jsonb);
