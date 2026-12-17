@@ -383,7 +383,7 @@ function createCloudWorker(options = {}) {
       });
       await networkProxy.stop();
       networkProxy = null;
-      modelProxy = createOmniRouteModelProxy({ baseUrl: omniRouteBase, apiKey: omniRouteKey });
+      modelProxy = createOmniRouteModelProxy({ baseUrl: omniRouteBase, apiKey: omniRouteKey, model, tokenBudget: claim.contract.budget.max_tokens });
       const modelEnvironment = await modelProxy.start();
       const runner = runWorker || createOpenCodeRunner({
         executable: sandboxExecutable,
