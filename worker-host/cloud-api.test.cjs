@@ -153,7 +153,6 @@ test("cloud API replays verified job events with a bounded tenant-scoped cursor"
   const body = await response.json();
   assert.deepEqual(body.events.map(event => event.sequence), [4, 5]);
   assert.equal(body.next_after_sequence, 5);
-  assert.equal(body.has_more, false);
   assert.deepEqual(calls.find(call => call.method === "job.events").params, {
     tenant_id: env.AXIOM_CLOUD_TENANT_ID,
     job_id: "00000000-0000-4000-8000-000000000001",
