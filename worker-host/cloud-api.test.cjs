@@ -126,3 +126,41 @@ test("cloud API rejects disallowed browser origins and mismatched idempotency he
   });
   assert.equal(mismatch.status, 400);
 });
+
+test("cloud API replays verified job events with a bounded tenant-scoped cursor", async t => {
+  const calls = [];
+  const coordinator = {
+    async start() {},
+    async close() {},
+    async call(method, params) {
+      calls.push({ method, params });
+      if (method === "job.reconcile") return { recovered: 0 };
+      if (method === "job.events") return [
+        { sequence: 4, event_type: "WORKER_EXECUTION_STARTED", payload_hex: "7b7d" },
+        { sequence: 5, event_type: "WORKER_OUTPUT_SEALED", payload_hex: "7b7d" },
+      ];
+      throw new Error("unexpected coordinator method");
+    },
+  };
+  const api = createCloudApi({ env, coordinator });
+  const address = await api.start({ host: "127.0.0.1", port: 0 });
+  t.after(() => api.stop());
+  const base = "http://127.0.0.1:" + address.port;
+  const headers = { authorization: "Bearer " + env.AXIOM_CLOUD_API_TOKEN };
+
+  const response = await fetch(base + "/v1/jobs/00000000-0000-4000-8000-000000000001/events?after=3&limit=10", { headers });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.events.map(event => event.sequence), [4, 5]);
+  assert.equal(body.next_after_sequence, 5);
+  assert.equal(body.has_more, false);
+  assert.deepEqual(calls.find(call => call.method === "job.events").params, {
+    tenant_id: env.AXIOM_CLOUD_TENANT_ID,
+    job_id: "00000000-0000-4000-8000-000000000001",
+    after_sequence: 3,
+    limit: 10,
+  });
+
+  const invalid = await fetch(base + "/v1/jobs/00000000-0000-4000-8000-000000000001/events?after=-1&limit=101", { headers });
+  assert.equal(invalid.status, 400);
+});
