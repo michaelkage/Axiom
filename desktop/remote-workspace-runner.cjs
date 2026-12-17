@@ -156,7 +156,7 @@ async function commitAndPushWorkspace(job, options = {}) {
   job.pushSucceeded = true;
   const remote = await execFileAsync("git", ["ls-remote", "--exit-code", "--heads", job.repositoryUrl, "refs/heads/" + job.branch], {
     timeout: options.verifyRemoteTimeout ?? 60000, signal: options.signal, maxBuffer: 1024 * 1024, windowsHide: true,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never", ...(options.env || {}) }
+    env: gitEnvironment(options)
   });
   const remoteSha = (remote.stdout.trim().split(/\s+/)[0] || "");
   if (remoteSha !== localSha) {
@@ -188,7 +188,7 @@ async function reconcileRemoteWorkspace(job, options = {}) {
   if (origin !== job.repositoryUrl) return { state: "conflict", reason: "The checkout origin does not match the persisted repository URL.", localSha, remoteSha: null };
   const remoteResult = await execFileAsync("git", ["ls-remote", "--exit-code", "--heads", job.repositoryUrl, "refs/heads/" + job.branch], {
     timeout: options.verifyRemoteTimeout ?? 60000, signal: options.signal, maxBuffer: 1024 * 1024, windowsHide: true,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never", ...(options.env || {}) }
+    env: gitEnvironment(options)
   });
   const remoteSha = remoteResult.stdout.trim().split(/\s+/)[0] || "";
   if (!/^[0-9a-f]{40,64}$/i.test(remoteSha)) return { state: "conflict", reason: "The remote branch did not return a valid commit SHA.", localSha, remoteSha: null };
@@ -231,7 +231,7 @@ async function pushReconciledWorkspace(job, options = {}) {
   if (verifiedLocalSha !== state.localSha || verifiedStatus) throw new Error("The local checkout changed during verification; refusing to push.");
   const currentRemote = await execFileAsync("git", ["ls-remote", "--exit-code", "--heads", job.repositoryUrl, "refs/heads/" + job.branch], {
     timeout: options.verifyRemoteTimeout ?? 60000, signal: options.signal, maxBuffer: 1024 * 1024, windowsHide: true,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never", ...(options.env || {}) }
+    env: gitEnvironment(options)
   });
   const remoteSha = currentRemote.stdout.trim().split(/\s+/)[0] || "";
   if (remoteSha !== state.remoteSha) throw new Error("Remote branch changed during recovery verification; refusing to push.");
@@ -239,7 +239,7 @@ async function pushReconciledWorkspace(job, options = {}) {
   await git(job.workspacePath, ["push", "origin", "HEAD:refs/heads/" + job.branch], { timeout: options.pushTimeout ?? 120000, signal: options.signal });
   const confirmed = await execFileAsync("git", ["ls-remote", "--exit-code", "--heads", job.repositoryUrl, "refs/heads/" + job.branch], {
     timeout: options.verifyRemoteTimeout ?? 60000, signal: options.signal, maxBuffer: 1024 * 1024, windowsHide: true,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never", ...(options.env || {}) }
+    env: gitEnvironment(options)
   });
   const confirmedSha = confirmed.stdout.trim().split(/\s+/)[0] || "";
   if (confirmedSha !== state.localSha) throw new Error("Push did not confirm the recovered commit SHA; workspace retained for manual recovery.");
