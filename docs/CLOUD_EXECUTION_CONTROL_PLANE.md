@@ -15,7 +15,7 @@ Axiom's desktop, PWA and mobile clients are control surfaces. Closing a client m
 The existing PostgreSQL migration establishes the job/event ledger, database-clock leases, fencing, transactional outbox and least-privilege runtime role. The new 0002 migration adds attempt history and bounded worker dispatch:
 
 1. A trusted scheduler performs policy/admission and moves a job to ADMITTED; workers cannot promote arbitrary QUEUED jobs.
-2. A worker calls axiom_claim_next_job(worker_id, lease_ttl_ms). The database selects one eligible job with FOR UPDATE SKIP LOCKED, creates a monotonically numbered attempt, and acquires a database-clock lease in the same transaction.
+2. A worker calls axiom_claim_next_job(worker_id, lease_ttl_ms). The database selects one eligible job with FOR UPDATE SKIP LOCKED, creates a monotonically numbered attempt, enforces one active attempt per worker, and acquires a database-clock lease in the same transaction. Expired attempt rows are marked interrupted before a replacement claim.
 3. The worker heartbeats through axiom_heartbeat_attempt. Lease expiry is capped by the job deadline. Checkpoint and workspace fields are opaque object-storage URIs with strict byte limits.
 4. A worker records only its execution outcome through axiom_record_attempt_result. The function checks the exact attempt, lease ID, worker ID, fencing token, current expiry and job deadline while holding the lease row lock.
 5. Execution success is not job success. A trusted verifier must inspect sealed output and required test evidence, then append the appropriate signed ledger event and drive the lifecycle state machine. Commit, push and deployment remain separate policy-controlled promotions.
