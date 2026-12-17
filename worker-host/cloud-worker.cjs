@@ -313,10 +313,56 @@ function createCloudWorker(options = {}) {
         },
       });
       const proxyEnvironment = await networkProxy.start();
+      await coordinator.call("worker.heartbeat", {
+        lease: leaseRef.value,
+        lease_ttl_ms: LEASE_TTL_MS,
+        provisioning: true,
+        workspace_uri: workspaceUri,
+      });
+
+      const directoryName = claim.job_id + "-" + claim.attempt_id;
+      const gitHome = path.join(workspaceRoot, "git-home", directoryName);
+      const sandboxHome = path.join(workspaceRoot, "sandbox-home", directoryName);
+      const sandboxTemp = path.join(sandboxHome, "tmp");
+      await fs.mkdir(gitHome, { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.join(sandboxHome, "config"), { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.join(sandboxHome, "data"), { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.join(sandboxHome, "cache"), { recursive: true, mode: 0o700 });
+      await fs.mkdir(sandboxTemp, { recursive: true, mode: 0o700 });
+      workspacePath = path.join(workspaceRoot, directoryName);
+      if (path.dirname(workspacePath) !== workspaceRoot) throw new Error("Workspace path escaped its managed root.");
+      const workspace = await createRemoteWorkspace({
+        mode: "temporary-full",
+        repositoryUrl: task.repositoryUrl,
+        branch: task.branch,
+        paths: [],
+      }, {
+        temporaryRoot: workspaceRoot,
+        workspacePath,
+        signal: controller.signal,
+        environmentAllowlist: GIT_ENV_ALLOWLIST,
+        env: gitEnvironment(gitHome, proxyEnvironment),
+      });
+      const baseCommit = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal, gitHome);
+      provisioningRef.value = false;
+      await coordinator.call("worker.heartbeat", {
+        lease: leaseRef.value,
+        lease_ttl_ms: LEASE_TTL_MS,
+        provisioning: false,
+        workspace_uri: workspaceUri,
+      });
       const runner = runWorker || createOpenCodeRunner({
         executable: sandboxExecutable,
         model: "omniroute/" + model,
         environment: {
+          HOME: sandboxHome,
+          USERPROFILE: sandboxHome,
+          XDG_CONFIG_HOME: path.join(sandboxHome, "config"),
+          XDG_DATA_HOME: path.join(sandboxHome, "data"),
+          XDG_CACHE_HOME: path.join(sandboxHome, "cache"),
+          TMPDIR: sandboxTemp,
+          TEMP: sandboxTemp,
+          TMP: sandboxTemp,
           OPENCODE_CONFIG_CONTENT: JSON.stringify({
             provider: {
               omniroute: {
@@ -330,36 +376,6 @@ function createCloudWorker(options = {}) {
           }),
           ...proxyEnvironment,
         },
-      });
-      await coordinator.call("worker.heartbeat", {
-        lease: leaseRef.value,
-        lease_ttl_ms: LEASE_TTL_MS,
-        provisioning: true,
-        workspace_uri: workspaceUri,
-      });
-
-      const directoryName = claim.job_id + "-" + claim.attempt_id;
-      workspacePath = path.join(workspaceRoot, directoryName);
-      if (path.dirname(workspacePath) !== workspaceRoot) throw new Error("Workspace path escaped its managed root.");
-      const workspace = await createRemoteWorkspace({
-        mode: "temporary-full",
-        repositoryUrl: task.repositoryUrl,
-        branch: task.branch,
-        paths: [],
-      }, {
-        temporaryRoot: workspaceRoot,
-        workspacePath,
-        signal: controller.signal,
-        environmentAllowlist: GIT_ENV_ALLOWLIST,
-        env: proxyEnvironment,
-      });
-      const baseCommit = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal);
-      provisioningRef.value = false;
-      await coordinator.call("worker.heartbeat", {
-        lease: leaseRef.value,
-        lease_ttl_ms: LEASE_TTL_MS,
-        provisioning: false,
-        workspace_uri: workspaceUri,
       });
       await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
         base_commit: baseCommit,
@@ -379,7 +395,7 @@ function createCloudWorker(options = {}) {
       if (controller.signal.aborted || lostRef.value) throw Object.assign(new Error("Worker execution was interrupted."), { name: "AbortError" });
 
       executionResult = execution;
-      const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution);
+      const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution, gitHome);
       sealedResult = sealed;
       checkpointUriRef.value = sealed.manifestUri;
       await coordinator.call("worker.heartbeat", {
