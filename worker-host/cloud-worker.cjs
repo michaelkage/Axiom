@@ -184,7 +184,11 @@ function createCloudWorker(options = {}) {
 
   const coordinator = options.coordinator || createCloudCoordinatorClient({ mode: "worker", workerId });
   const runWorker = options.runWorker || null;
-  const onLog = options.onLog || (message => process.stderr.write(redact(message) + "\n"));
+  const onLog = options.onLog || (message => {
+    const line = String(message || "");
+    if (/^\\[(?:stdout|stderr)\\]/.test(line)) return;
+    process.stderr.write(redact(line) + "\\n");
+  });
   const pollMs = Math.max(1_000, Math.min(Number(options.pollMs || env.AXIOM_CLOUD_POLL_MS || 3_000), 30_000));
   let stopping = false;
   let activeController = null;
@@ -257,7 +261,11 @@ function createCloudWorker(options = {}) {
       networkProxy = createNetworkPolicyProxy({
         authorize: request => allowedHosts.has(request.hostname) &&
           ((request.protocol === "https:" && request.port === 443) || (request.protocol === "http:" && request.port === 80)),
-        onBlocked: event => onLog("Outbound request blocked for " + String(event.url).slice(0, 240) + ": " + String(event.reason).slice(0, 240)),
+        onBlocked: event => {
+          let destination = "unknown";
+          try { const url = new URL(event.url); destination = url.hostname + url.pathname.slice(0, 120); } catch {}
+          onLog("Outbound request blocked for " + destination + ": " + String(event.reason).slice(0, 240));
+        },
       });
       const proxyEnvironment = await networkProxy.start();
       const runner = runWorker || createOpenCodeRunner({
