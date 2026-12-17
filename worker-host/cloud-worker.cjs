@@ -219,6 +219,9 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, 
     env: gitEnvironment(gitHome),
   });
   const changedPaths = namesBuffer.stdout.toString("utf8").split("\0").filter(Boolean);
+  if (changedPaths.length > 500 || changedPaths.some(value => Buffer.byteLength(value) > 512)) {
+    throw new Error("Execution changed-path manifest exceeds its safety limits.");
+  }
   const sensitive = changedPaths.filter(value =>
     /(^|\/)(\.env(?:\.[^/]+)?|credentials?(?:\.[^/]*)?|secrets?(?:\.[^/]*)?|id_rsa|id_ed25519|\.npmrc|\.pypirc)(\/|$)|\.(?:pem|key|p12|pfx|tfstate)$/i.test(value)
   );
@@ -247,7 +250,7 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, 
     completed_at: new Date().toISOString(),
     exit_code: execution.exitCode,
     summary: redact(execution.summary),
-    changed_paths: changedPaths.slice(0, 500).map(value => value.slice(0, 512)),
+    changed_paths: changedPaths,
     patch_digest: patchDigest,
     patch_bytes: patch.length,
     patch_uri: patchPath ? "renderdisk://artifacts/" + claim.job_id + "/" + claim.attempt_id + "/changes.patch" : null,
