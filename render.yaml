@@ -8,7 +8,6 @@ services:
     dockerContext: .
     dockerCommand: node /app/worker-host/cloud-api-server.cjs
     healthCheckPath: /health
-    maxShutdownDelaySeconds: 30
     autoDeployTrigger: off
     envVars:
       - key: NODE_ENV
