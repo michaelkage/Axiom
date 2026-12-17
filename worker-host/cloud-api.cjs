@@ -183,7 +183,14 @@ function createCloudApi(options = {}) {
 
   async function handle(req, res) {
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    if (req.method === "GET" && url.pathname === "/health") return send(res, 200, { status: "ok", service: "axiom-cloud-api", protocol: 1 });
+    if (req.method === "GET" && url.pathname === "/health") {
+      try {
+        const runtime = await coordinator.call("runtime.health", {});
+        return send(res, 200, { status: "ok", service: "axiom-cloud-api", protocol: 1, coordinator: runtime.status });
+      } catch {
+        return send(res, 503, { status: "unavailable", service: "axiom-cloud-api" });
+      }
+    }
     if (!authorize(req, res)) return;
     if (req.method === "POST" && url.pathname === "/v1/jobs") {
       try {
