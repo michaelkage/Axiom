@@ -300,10 +300,19 @@ function createCloudWorker(options = {}) {
       const proxyEnvironment = await networkProxy.start();
       const runner = runWorker || createOpenCodeRunner({
         executable: sandboxExecutable,
-    model: "openai/" + model,
+        model: "omniroute/" + model,
         environment: {
-          OPENAI_BASE_URL: omniRouteBase.replace(/\/$/, ""),
-          OPENAI_API_KEY: omniRouteKey,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({
+            provider: {
+              omniroute: {
+                npm: "@ai-sdk/openai-compatible",
+                name: "OmniRoute",
+                options: { baseURL: omniRouteBase.replace(/\/$/, ""), apiKey: omniRouteKey },
+                models: { [model]: { name: model } },
+              },
+            },
+            model: "omniroute/" + model,
+          }),
           ...proxyEnvironment,
         },
       });
