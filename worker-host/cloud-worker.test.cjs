@@ -3,8 +3,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const os = require("node:os");
+const fs = require("node:fs/promises");
+const { execFileSync } = require("node:child_process");
 const { buildContract } = require("./cloud-api.cjs");
-const { validateClaim, validateWorkspaceRoot, createCloudWorker } = require("./cloud-worker.cjs");
+const { validateClaim, validateWorkspaceRoot, sealWorkspace, createCloudWorker } = require("./cloud-worker.cjs");
 
 const env = {
   AXIOM_CLOUD_TENANT_ID: "tenant-a",
@@ -42,6 +45,43 @@ function makeClaim(overrides = {}) {
     ...overrides,
   };
 }
+
+
+test("sealed artifact manifest records the actual Git HEAD commit", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "axiom-seal-test-"));
+  const workspace = path.join(root, "workspace");
+  const gitHome = path.join(root, "git-home");
+  const claim = {
+    job_id: "10000000-0000-4000-8000-000000000001",
+    attempt_id: "20000000-0000-4000-8000-000000000001",
+    attempt_number: 1,
+  };
+  try {
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(gitHome, { recursive: true });
+    execFileSync("git", ["init", "-b", "main", workspace], { stdio: "ignore" });
+    execFileSync("git", ["-C", workspace, "config", "user.name", "Axiom Test"]);
+    execFileSync("git", ["-C", workspace, "config", "user.email", "axiom-test@example.invalid"]);
+    await fs.writeFile(path.join(workspace, "README.md"), "before\n");
+    execFileSync("git", ["-C", workspace, "add", "--all"]);
+    execFileSync("git", ["-C", workspace, "commit", "-m", "base"], { stdio: "ignore" });
+    const baseCommit = execFileSync("git", ["-C", workspace, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const originalConfig = await fs.readFile(path.join(workspace, ".git", "config"));
+    await fs.writeFile(path.join(workspace, "README.md"), "after\n");
+
+    const sealed = await sealWorkspace(
+      root, claim, workspace, baseCommit,
+      { exitCode: 0, summary: "ok" }, gitHome, originalConfig,
+    );
+    const actualHead = execFileSync("git", ["-C", workspace, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    assert.equal(sealed.manifest.head_commit, actualHead);
+    assert.match(sealed.manifest.head_commit, /^[a-f0-9]{40,64}$/i);
+    assert.equal(sealed.manifest.base_commit, baseCommit);
+    assert.equal(sealed.manifest.patch_bytes > 0, true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
 
 test("cloud worker validates contract target, branch and bounded resource policy", () => {
   const task = validateClaim(makeClaim());
