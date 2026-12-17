@@ -42,6 +42,9 @@ test("Rust runtime client performs health, submit, get and graceful shutdown", a
   fs.writeFileSync(path.join(resourceRoot, "axiom-runtime", "axiom-runtime"), "");
   const child = fakeChild();
   const values = new Map();
+  const previousSecret = process.env.AXIOM_TEST_PARENT_SECRET;
+  process.env.AXIOM_TEST_PARENT_SECRET = "must-not-inherit";
+  let spawnedEnvironment;
   const client = createRustRuntimeClient({
     app: { isPackaged: true, getPath: () => path.join(root, "userdata") },
     secureStore: {
@@ -49,15 +52,16 @@ test("Rust runtime client performs health, submit, get and graceful shutdown", a
       set: (_namespace, key, value) => values.set(key, value)
     },
     fsImpl: fs,
-    spawnImpl: () => child
+    spawnImpl: (_executable, _args, options) => { spawnedEnvironment = options.env; return child; }
   });
   // The packaged executable is resolved from Electron's resources directory.
-  Object.defineProperty(process, "__axiomTestResources", { value: resourceRoot, configurable: true });
   const originalResourcesPath = process.resourcesPath;
   try {
     Object.defineProperty(process, "resourcesPath", { value: resourceRoot, configurable: true });
     const health = await client.start();
     assert.equal(health.status, "ready");
+    assert.equal(spawnedEnvironment.AXIOM_TEST_PARENT_SECRET, undefined);
+    assert.equal(typeof spawnedEnvironment.AXIOM_RUNTIME_SIGNING_KEY_HEX, "string");
     assert.equal(client.isReady(), true);
     const submitted = await client.submit({ objective: "test" });
     assert.equal(submitted.id, "test-job");
@@ -68,7 +72,8 @@ test("Rust runtime client performs health, submit, get and graceful shutdown", a
   } finally {
     if (originalResourcesPath === undefined) delete process.resourcesPath;
     else Object.defineProperty(process, "resourcesPath", { value: originalResourcesPath, configurable: true });
-    delete process.__axiomTestResources;
+    if (previousSecret === undefined) delete process.env.AXIOM_TEST_PARENT_SECRET;
+    else process.env.AXIOM_TEST_PARENT_SECRET = previousSecret;
     await fs.promises.rm(root, { recursive: true, force: true });
   }
 });
