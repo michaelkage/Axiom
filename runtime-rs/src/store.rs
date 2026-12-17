@@ -19,7 +19,7 @@ pub struct JobSnapshot {
     pub current_attempt: Option<Uuid>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lease {
     pub job_id: Uuid,
     pub attempt_id: Uuid,
