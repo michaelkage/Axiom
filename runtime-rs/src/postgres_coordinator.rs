@@ -277,7 +277,7 @@ impl PostgresCoordinator {
                 .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
             let mut transaction = client.transaction()?;
             let job = transaction.query_opt(
-                "SELECT contract_json,contract_hash,state,sequence,expires_at,current_attempt_id \
+                "SELECT contract_json,contract_hash,state,sequence,(expires_at IS NOT NULL AND expires_at<=clock_timestamp()),current_attempt_id \
                  FROM axiom_jobs WHERE job_id=$1 AND tenant_id=$2 FOR UPDATE",
                 &[&job_id,&tenant_id],
             )?;
