@@ -42,7 +42,7 @@ function createCloudWorker(options = {}) {
     const leaseToken = job.lease_token;
     const controller = new AbortController();
     const heartbeatStop = new AbortController();
-    const state = { controller, leaseLost: false };
+    const state = { controller, leaseLost: false, shutdownRequested: false };
     active.set(jobId, state);
     const event = (type, detail = {}) => { try { onEvent({ type, workerId, jobId, ...detail }); } catch {} };
     try {
@@ -88,6 +88,10 @@ function createCloudWorker(options = {}) {
 
       if (state.leaseLost) {
         event("job.abandoned_after_lease_loss");
+        return;
+      }
+      if (state.shutdownRequested) {
+        event("job.left_for_lease_recovery");
         return;
       }
       const status = failure ? (failure?.code === "AXIOM_JOB_BLOCKED" ? "blocked" : failure?.name === "AbortError" ? "cancelled" : "failed") : "succeeded";
@@ -153,7 +157,10 @@ function createCloudWorker(options = {}) {
     },
     async stop({ abortActive = true } = {}) {
       stopping = true;
-      if (abortActive) for (const state of active.values()) state.controller.abort(Object.assign(new Error("Worker is shutting down."), { name: "AbortError" }));
+      if (abortActive) for (const state of active.values()) {
+        state.shutdownRequested = true;
+        state.controller.abort(Object.assign(new Error("Worker is shutting down; the lease will expire for safe recovery."), { name: "WorkerShutdownError" }));
+      }
       await loopPromise;
       await Promise.allSettled([...active.keys()].map(async id => {
         while (active.has(id)) await new Promise(resolve => setTimeout(resolve, 10));
