@@ -37,14 +37,17 @@ function validateWorkspaceRoot(env) {
   return resolved;
 }
 
-function validateClaim(claim) {
+function validateClaim(claim, requiredGatewayHost = null) {
   const contract = claim?.contract;
   if (!claim || !contract || !claim.lease || !claim.job_id || !claim.attempt_id) {
     throw new Error("Coordinator returned an incomplete worker claim.");
   }
   if (contract.job_id !== claim.job_id || contract.schema_version !== 1 ||
+      claim.lease.job_id !== claim.job_id || claim.lease.attempt_id !== claim.attempt_id ||
+      !Number.isInteger(claim.attempt_number) || claim.attempt_number < 1 ||
       contract.isolation?.allow_production_writes !== false ||
-      contract.isolation?.filesystem !== "git_worktree") {
+      contract.isolation?.filesystem !== "git_worktree" || contract.commit_mode !== "human_approval" ||
+      contract.max_attempts !== 3 || contract.budget?.max_retries !== 2) {
     throw new Error("Claimed job violates the cloud worker execution contract.");
   }
   const prompt = contract.desired_outcome?.prompt;
@@ -60,6 +63,7 @@ function validateClaim(claim) {
   if (repository.protocol !== "https:" || repository.username || repository.password ||
       repository.search || repository.hash || !Array.isArray(allowedHosts) ||
       !allowedHosts.includes(repository.hostname.toLowerCase()) ||
+      (requiredGatewayHost && !allowedHosts.includes(requiredGatewayHost.toLowerCase())) ||
       !/^\/[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}(?:\.git)?\/?$/.test(repository.pathname)) {
     throw new Error("Claimed repository target is outside the immutable network allowlist.");
   }
@@ -210,7 +214,7 @@ function createCloudWorker(options = {}) {
   }
 
   async function processClaim(claim) {
-    const task = validateClaim(claim);
+    const task = validateClaim(claim, gateway.hostname);
     const controller = new AbortController();
     activeController = controller;
     const leaseRef = { value: claim.lease };
@@ -292,10 +296,6 @@ function createCloudWorker(options = {}) {
         provisioning: false,
         workspace_uri: workspaceUri,
       });
-      if (!Array.isArray(claim.contract.isolation?.network?.allowlist) || !claim.contract.isolation.network.allowlist.includes(gateway.hostname.toLowerCase())) {
-        throw new Error("OmniRoute host is not present in the job network allowlist.");
-      }
-
       await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
         base_commit: baseCommit,
         repository_host: new URL(task.repositoryUrl).hostname,
