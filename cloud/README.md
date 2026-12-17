@@ -35,5 +35,19 @@ Axiom clients (desktop, PWA and mobile) are command centres. They submit objecti
 ## Database migration
 Apply migrations/0001_execution_ledger.sql to a dedicated Neon database before connecting workers. This is a service-side schema. Do not grant browser roles access or expose the Neon connection string. Supabase Auth adapters are not part of this milestone; ownership validation remains an API boundary until the paused auth work is resumed.
 
+## Neon worker process
+
+The first durable worker consumer is implemented in `worker-host/cloud-worker.cjs`. It is deliberately separate from the local HTTP Worker Host:
+
+- Claims jobs through `axiom_cloud.claim_next_job` and marks them running only while the lease token is current.
+- Renews leases on a bounded heartbeat interval. A failed or rejected heartbeat aborts the handler and prevents stale completion.
+- Persists success/failure/blocked/cancelled outcomes through the fenced `finish_job` function.
+- Bounds concurrency and supports graceful SIGTERM/SIGINT shutdown.
+- Emits metadata-only operational events; prompts, job input and provider responses are not logged.
+
+Start it with `npm run start:cloud` from `worker-host/`. Configure `NEON_DATABASE_URL`, `AXIOM_JOB_HANDLER_MODULE` (an absolute path to a server-side module exporting `handleJob(job, context)`), and optional `AXIOM_CLOUD_WORKER_ID`, `AXIOM_CLOUD_CONCURRENCY`, `AXIOM_CLOUD_LEASE_SECONDS`, `AXIOM_CLOUD_HEARTBEAT_MS`, and `AXIOM_CLOUD_POLL_MS`. The handler is intentionally injected: this worker does not pretend that a planner/coder/reviewer agent has been implemented. Keep the handler and all provider credentials server-side.
+
+The legacy `worker-host/host.cjs` remains the local HTTP execution service and continues to use its local job store. Do not route production traffic to the cloud worker until the PostgreSQL integration workflow passes and a real server-side handler has been reviewed and tested.
+
 ## Current implementation boundary
 This migration establishes the durable data contract; it does **not** yet convert worker-host/host.cjs from its local JSON store to Neon, deploy Render services, configure Supabase project tables/realtime, or wire OmniRoute coding/reviewer/supervisor agents. Those are subsequent implementation and validation gates. The existing Worker Host remains unchanged until the Neon adapter passes restart, concurrent-claim, lease-expiry, stale-worker fencing and failure-recovery tests.
