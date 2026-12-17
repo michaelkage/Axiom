@@ -3,6 +3,7 @@
 const http = require("node:http");
 const crypto = require("node:crypto");
 const { createCloudCoordinatorClient } = require("./cloud-coordinator-client.cjs");
+const { createS3ArtifactStore } = require("./s3-artifact-store.cjs");
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_RATE_KEYS = 1000;
@@ -15,6 +16,18 @@ function safeEqual(left, right) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+function sendBinary(res, bytes, contentType, filename, digest) {
+  res.writeHead(200, {
+    "content-type": contentType,
+    "content-length": bytes.length,
+    "content-disposition": 'attachment; filename="' + filename + '"',
+    "content-digest": "sha-256=:" + Buffer.from(digest, "hex").toString("base64") + ":",
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+  });
+  res.end(bytes);
+}
 function send(res, status, value) {
   const body = JSON.stringify(value);
   res.writeHead(status, {
@@ -155,6 +168,13 @@ function createCloudApi(options = {}) {
   const allowedHosts = parseAllowedHosts(env);
   const origins = new Set(String(env.AXIOM_CLOUD_ALLOWED_ORIGINS || "").split(",").map(value => value.trim()).filter(Boolean));
   const coordinator = options.coordinator || createCloudCoordinatorClient({ mode: "api", ...(options.coordinatorOptions || {}) });
+  const artifactStore = options.artifactStore || createS3ArtifactStore({
+    endpoint: env.AXIOM_ARTIFACT_S3_ENDPOINT,
+    bucket: env.AXIOM_ARTIFACT_S3_BUCKET,
+    region: env.AXIOM_ARTIFACT_S3_REGION,
+    accessKeyId: env.AXIOM_ARTIFACT_S3_READ_ACCESS_KEY_ID,
+    secretAccessKey: env.AXIOM_ARTIFACT_S3_READ_SECRET_ACCESS_KEY,
+  });
   const rate = new Map();
   let server = null;
   let reconcileTimer = null;
@@ -245,6 +265,49 @@ function createCloudApi(options = {}) {
       }
     }
 
+    const artifactMatch = url.pathname.match(/^\/v1\/jobs\/([0-9a-f-]{36})\/attempts\/([0-9a-f-]{36})\/artifacts\/(manifest|patch)$/i);
+    if (req.method === "GET" && artifactMatch) {
+      const [, jobId, attemptId, kind] = artifactMatch;
+      try {
+        let cursor = 0;
+        let sealedEvent = null;
+        let pages = 0;
+        while (pages++ < 41) {
+          const events = await coordinator.call("job.events", { tenant_id: tenantId, job_id: jobId, after_sequence: cursor, limit: 100 });
+          if (!Array.isArray(events) || events.length > 100) throw new Error("Invalid verified event page.");
+          if (!events.length) break;
+          for (const event of events) {
+            if (!Number.isSafeInteger(event.sequence) || event.sequence <= cursor) throw new Error("Event cursor did not advance.");
+            cursor = event.sequence;
+            if (event.event_type !== "WORKER_OUTPUT_SEALED") continue;
+            let payload;
+            try { payload = JSON.parse(Buffer.from(event.payload_hex, "hex").toString("utf8")); }
+            catch { throw new Error("Sealed event payload is invalid."); }
+            if (payload && payload.attempt_id === attemptId) sealedEvent = payload;
+          }
+          if (events.length < 100) break;
+        }
+        if (pages > 41) throw new Error("Artifact event history exceeds the bounded scan limit.");
+        if (!sealedEvent) return send(res, 404, { error: "Sealed artifact not found." });
+        const prefix = "s3://" + env.AXIOM_ARTIFACT_S3_BUCKET + "/axiom/" + jobId + "/" + attemptId + "/";
+        const manifestUri = prefix + "manifest.json";
+        const patchUri = prefix + "changes.patch";
+        if (sealedEvent.artifact_uri !== manifestUri || !/^[a-f0-9]{64}$/i.test(String(sealedEvent.artifact_digest))) throw new Error("Manifest reference failed job/attempt binding.");
+        const manifestResult = await artifactStore.get(manifestUri, sealedEvent.artifact_digest, 512 * 1024);
+        let manifest;
+        try { manifest = JSON.parse(manifestResult.bytes.toString("utf8")); }
+        catch { throw new Error("Manifest JSON is invalid."); }
+        if (manifest.schema_version !== 1 || manifest.job_id !== jobId || manifest.attempt_id !== attemptId || manifest.patch_uri !== (sealedEvent.patch_uri || null) || manifest.patch_digest !== (sealedEvent.patch_digest || null) || manifest.patch_bytes !== sealedEvent.patch_bytes) throw new Error("Manifest does not match the verified event ledger.");
+        if (kind === "manifest") return sendBinary(res, manifestResult.bytes, "application/json", "axiom-" + attemptId + "-manifest.json", manifestResult.digest);
+        if (!sealedEvent.patch_uri || !sealedEvent.patch_digest || !Number.isSafeInteger(sealedEvent.patch_bytes) || sealedEvent.patch_bytes < 1 || sealedEvent.patch_bytes > 8 * 1024 * 1024 || sealedEvent.patch_uri !== patchUri || manifest.patch_uri !== patchUri) return send(res, 404, { error: "This attempt has no patch artifact." });
+        const patchResult = await artifactStore.get(patchUri, sealedEvent.patch_digest, 8 * 1024 * 1024);
+        if (patchResult.sizeBytes !== sealedEvent.patch_bytes || manifest.patch_bytes !== patchResult.sizeBytes) throw new Error("Patch size does not match the sealed event.");
+        return sendBinary(res, patchResult.bytes, "application/vnd.axiom.git-patch", "axiom-" + attemptId + "-changes.patch", patchResult.digest);
+      } catch (error) {
+        const status = error.code === -32004 ? 404 : 503;
+        return send(res, status, { error: status === 404 ? "Sealed artifact not found." : "Artifact integrity verification or retrieval failed." });
+      }
+    }
     const match = url.pathname.match(/^\/v1\/jobs\/([0-9a-f-]{36})$/i);
     if (req.method === "GET" && match) {
       try {
