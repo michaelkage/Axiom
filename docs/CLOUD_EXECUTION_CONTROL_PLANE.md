@@ -1,52 +1,72 @@
 # Cloud execution control plane
 
-## Scope and deployment boundary
+## Product boundary
 
-Axiom's desktop, PWA and mobile clients are control surfaces. Closing a client must not cancel or own a cloud job. The cloud control plane owns authentication, tenant scoping, job submission, scheduling, event delivery and operator controls. Bounded workers own execution only while holding a current database lease.
+Axiom's desktop, PWA and mobile clients are control surfaces. Closing a client does not own or cancel cloud execution. Neon is the source of truth for job contracts, state transitions, attempts, leases and signed events.
 
-- **OmniRoute** remains the model gateway. Configure its HTTPS base URL and API credential in the cloud service's secret store; never assume localhost or bake a key into the app.
-- **PostgreSQL (Neon)** is the authoritative job, event, attempt and lease store. SQLite is single-process/local only and must never coordinate cloud workers.
-- **Render** hosts a small API process and a separately bounded worker process. No model inference runs on Render.
-- **Object storage** holds repository snapshots, workspace checkpoints, logs and large artifacts. PostgreSQL stores bounded metadata and opaque object references, never workspace archives or unbounded logs.
-- **Git** remains the source of truth for repository revisions. A worker must bind every attempt to a base revision and isolated job-owned workspace.
+- **Axiom API**: authenticated, tenant-scoped job submission and lookup.
+- **Axiom worker**: bounded remote execution using the existing Worker Host/OpenCode and Git workspace code.
+- **OmniRoute**: external model gateway only. Render does not host model inference.
+- **Neon PostgreSQL**: authoritative job/attempt/event/lease state.
+- **Render**: separate lightweight API and worker services. Start with one worker process and one active attempt.
+- **Worker persistent disk**: the first single-worker workspace/artifact store. References use the opaque renderdisk:// scheme. This is durable only for the service with that attached disk; it is not shared storage and is not a horizontal-scaling solution. A shared S3-compatible object-storage adapter remains required before multiple worker replicas.
+- **Git**: source-of-truth for repository revisions. Each attempt records its base commit and owns an isolated workspace path.
 
-## Dispatch contract
+## Implemented control-plane slice
 
-The existing PostgreSQL migration establishes the job/event ledger, database-clock leases, fencing, transactional outbox and least-privilege runtime role. The new 0002 migration adds attempt history and bounded worker dispatch:
+### PostgreSQL migration 0002
 
-1. A trusted scheduler performs policy/admission and moves a job to ADMITTED; workers cannot promote arbitrary QUEUED jobs.
-2. A worker calls axiom_claim_next_job(worker_id, lease_ttl_ms). The database selects one eligible job with FOR UPDATE SKIP LOCKED, creates a monotonically numbered attempt, enforces one active attempt per worker, and acquires a database-clock lease in the same transaction. Expired attempt rows are marked interrupted before a replacement claim.
-3. The Rust PostgresCoordinator adapter now uses TLS, signs submissions and worker events with the existing HMAC ledger, verifies claimed contract digests, and revalidates tenant-scoped ledger chains. Worker lifecycle events are appended through axiom_append_worker_event, which locks the job then the lease, checks the fencing tuple and exact previous event hash, and permits only SANDBOX_CREATING, EXECUTING and OUTPUT_SEALED transitions. The worker obtains signing context through a narrow SECURITY DEFINER function instead of reading tenant tables directly.
-3. The worker heartbeats through axiom_heartbeat_attempt. Lease expiry is capped by the job deadline. Checkpoint and workspace fields are opaque object-storage URIs with strict byte limits.
-4. A worker records only its execution outcome through axiom_record_attempt_result. The function checks the exact attempt, lease ID, worker ID, fencing token, current expiry and job deadline while holding the lease row lock.
-5. Execution success is not job success. A trusted verifier must inspect sealed output and required test evidence, then append the appropriate signed ledger event and drive the lifecycle state machine. Commit, push and deployment remain separate policy-controlled promotions.
+The migration adds durable per-job attempt history, atomic dispatch with FOR UPDATE SKIP LOCKED, one active attempt per worker, database-clock leases, monotonically increasing fencing tokens, heartbeat/checkpoint metadata and stale-result rejection.
 
-The attempt table retains every attempt; a retry never overwrites the previous result. Fencing tokens increase across lease replacement, so a resumed or delayed worker cannot mutate current state. The migration creates a non-login axiom_worker capability role with execute-only access to claim, event-context, heartbeat, lease-bound event and result functions; it has no direct SELECT access to tenant tables or unrestricted ledger append rights. Provision a dedicated login per worker process as a member of axiom_worker, separately from the trusted API login granted axiom_runtime. For axiom_worker sessions, SQL binds the claimed worker_id to PostgreSQL session_user so one worker credential cannot impersonate another. The trusted API role remains privileged and must never be used by execution workers.
+The Rust PostgresCoordinator adapter provides:
+
+- TLS-required PostgreSQL connections with bounded connect, statement and lock timeouts.
+- Signed job submission and normalized idempotency semantics (generated job IDs and timestamps may change on a retry, while the stable task intent must match).
+- Tenant-scoped lookup and cryptographic event-chain verification.
+- Atomic claim, lease heartbeat, signed worker lifecycle events and fenced result recording.
+- A trusted admission transition from RECEIVED through VALIDATING and QUEUED to ADMITTED. The API must perform tenant, repository, network and resource checks before invoking it.
+- A separate non-login axiom_worker capability role. Worker sessions have function-only access, no direct tenant-table reads and no unrestricted ledger append. A worker login must be a member of axiom_worker, and its worker_id is bound to PostgreSQL session_user. The trusted API login uses axiom_runtime and must never be shared with workers.
+
+Worker lifecycle events are limited to SANDBOX_CREATING, EXECUTING and OUTPUT_SEALED. The database checks the exact job, current attempt, lease ID, worker identity, fencing token and previous event hash while holding the relevant locks. A successful execution result is rejected until OUTPUT_SEALED. Recording a terminal attempt expires its lease. INTERRUPTED is assigned by recovery, not self-reported by a worker.
+
+### Rust coordinator process
+
+The axiom-cloud-coordinator binary exposes a bounded JSON-RPC stdio protocol. API mode exposes submit/admit/get/ledger verification. Worker mode exposes claim/heartbeat/event/result only. It requires AXIOM_CLOUD_DATABASE_URL, AXIOM_RUNTIME_SIGNING_KEY_HEX and AXIOM_RUNTIME_KEY_ID. Worker mode additionally requires AXIOM_WORKER_ID to match its dedicated PostgreSQL login.
+
+### Node cloud services
+
+- worker-host/cloud-api-server.cjs exposes authenticated POST /v1/jobs, GET /v1/jobs/:id and unauthenticated /health. Tenant identity is configured server-side, never accepted from the request. It validates HTTPS repository targets against exact configured hosts, limits request size and rate, and applies bounded job budgets before admission.
+- worker-host/cloud-worker-server.cjs runs a single bounded claim/execute loop. It uses 30-second leases, 10-second heartbeats, the existing remote Git workspace provisioner and OpenCode runner, and records sealed patch/manifest artifacts on the worker's attached persistent disk.
+- Git and model HTTP traffic are routed through Axiom's existing hostname-aware network policy proxy. It checks exact allowlisted host/port policy, DNS results and TLS SNI. This is an application-layer proxy; it does not by itself prevent a malicious child process from bypassing proxy environment variables with direct sockets.
+
+The cloud worker deliberately fails closed unless an operator supplies a Linux sandbox executor at AXIOM_CLOUD_SANDBOX_EXECUTOR and the expected AXIOM_CLOUD_SANDBOX_PROFILE. No bundled, verified OpenCode OS-sandbox adapter or container-level direct-egress enforcement is claimed yet. Do not enable unattended execution until that wrapper and its egress restrictions are independently validated.
 
 ## Render resource profile
 
-Start with one worker process and one active job per process. Set a hard process memory limit from the Render instance tier and leave headroom for Node/Rust runtime, TLS, Git and child-process overhead. Do not add an in-memory queue, Redis, a model server, a browser fleet or parallel sub-agents to the Render control plane.
+Keep the API stateless and the worker single-concurrency. Do not add an in-memory job queue, Redis, Kubernetes, model servers, browser fleets or parallel sub-agents.
 
-- API: stateless, request-bounded, short database transactions, strict body and response caps.
-- Worker: one active attempt, bounded poll interval with jitter, lease heartbeat, fixed command timeout, bounded stdout/stderr tail, bounded clone depth where Git semantics permit, and guaranteed cancellation on lease loss.
-- Durable data: Neon for state; object storage for checkpoints and large logs; Git for committed source.
-- Recovery: after restart, an expired lease can be claimed by another worker. It must restore only a verified checkpoint matching the job, attempt lineage and base revision; otherwise it starts a clean isolated attempt.
-- Shutdown: stop claiming, signal the active child process, persist the last safe checkpoint, release/expire the exact lease, then exit within the platform grace period.
+- API: strict body limits, short transactions, tenant-scoped queries and bounded responses.
+- Worker: one active attempt, jittered polling, lease heartbeats, fixed task deadlines, bounded process output, 8 MiB patch cap, 64 KiB worker-event payload cap and no automatic commit/push.
+- Persistent disk: configure AXIOM_CLOUD_WORKSPACE_ROOT on an attached Render disk and set AXIOM_CLOUD_WORKSPACE_DURABLE=1 only after confirming the mount. Workspaces are retained for inspection; automatic checkpoint restoration and retention cleanup are not yet implemented.
+- Recovery: expired leases are fenced and old attempts are retained as INTERRUPTED. The current worker starts a fresh Git checkout for a replacement attempt. Verified workspace checkpoint restoration is a follow-up.
+- Shutdown: stop claiming, abort the active child, stop the proxy and allow the exact lease to expire. A replacement worker may claim only after database recovery permits it.
 
-## Security invariants
+## Security invariants and current gaps
 
-- Every API request is authenticated and scoped to a tenant; a client-supplied tenant ID is never trusted.
-- Worker identity is service-authenticated, not accepted from a public request body.
-- Workers receive only short-lived lease-scoped credentials and never receive the database owner or migration credentials.
-- Database functions are exposed only through the non-login axiom_runtime role. The application login is a separate role granted membership in it.
-- Worker commands, repository URLs, outbound hosts, MCP tools, plugin calls and deployment targets are evaluated by the existing Axiom security policy. The cloud adapter must not weaken project-scoped policy or gateway enforcement.
-- No push, production deployment, secret read or privileged MCP call occurs merely because a model requested it; existing approval and signed verification gates remain authoritative.
-- Logs are redacted and size-limited. Secrets never enter events, checkpoints, artifacts or model prompts.
+- API requests require a bearer token and a server-configured tenant. The initial API is single-tenant per service configuration; user identity federation and per-user authorization are not implemented.
+- Worker database credentials are separate from API credentials. Worker IDs are bound to the actual PostgreSQL login.
+- Workers cannot read tenant tables directly, append arbitrary ledger events, self-verify, approve, commit, push or deploy.
+- Repository targets are HTTPS-only and exact-host allowlisted. The worker revalidates the immutable contract before cloning.
+- Model and Git HTTP traffic uses the policy proxy. Direct egress is not yet OS-enforced; a verified sandbox/egress wrapper is a deployment blocker.
+- No reviewer/coder loop, proof verifier, approval UI, event replay/SSE, cancellation API, artifact download API, automatic retry scheduler, production promotion, shared object storage or cross-device workspace restoration is complete.
+- Logs and summaries are bounded and redacted. Secrets must not be put into events, manifests, workspace paths or model prompts.
 
-## Rollout order
+## Validation and rollout
 
-1. Apply and regression-test migrations 0001 and 0002 on a disposable PostgreSQL 15+ database; the Rust adapter and SQL contracts are implemented but not yet database-validated.
-2. Expose a small authenticated HTTP API over the trusted axiom_runtime adapter; keep the local stdio host for desktop development.
-3. Add the Render worker loop using the separate axiom_worker database identity, one active lease, durable object-store checkpoints and OmniRoute client configuration.
-4. Add client reconnect/event replay, pause/cancel/resume and approval UI.
-5. Only then enable unattended cloud jobs. Until all steps are complete, the cloud service is not production-ready.
+1. Apply migrations 0001 and 0002 and run both SQL regression scripts on disposable PostgreSQL 15+.
+2. Run cargo fmt, cargo test and Clippy; run worker-host tests and desktop remote-workspace tests.
+3. Provision separate API and worker database logins. Grant the worker login membership in axiom_worker only; do not reuse the API login.
+4. Build and deploy the coordinator binary with the Node API and worker services. Configure OmniRoute HTTPS credentials, exact allowed hosts, tenant/API token and the attached worker disk.
+5. Implement and validate the OS sandbox executor and direct-egress restrictions before enabling any untrusted model-generated shell execution.
+6. Add durable shared object storage, verified checkpoint restoration, independent reviewer loop, scheduler/retry reconciliation, event streaming, cancel/pause/resume and client controls.
+7. Only after all checks pass enable unattended cloud jobs. This branch is an implementation milestone, not a production-ready deployment.
