@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS axiom_cloud.runs (
  CHECK (spent_cost_microusd <= max_cost_microusd OR max_cost_microusd = 0)
 );
 CREATE INDEX IF NOT EXISTS runs_owner_updated_idx ON axiom_cloud.runs (owner_id, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS runs_owner_idempotency_idx ON axiom_cloud.runs (owner_id, (metadata->>'idempotency_key')) WHERE metadata ? 'idempotency_key';
 CREATE INDEX IF NOT EXISTS runs_runnable_idx ON axiom_cloud.runs (created_at) WHERE status = 'active' AND stop_requested = false;
 
 CREATE TABLE IF NOT EXISTS axiom_cloud.jobs (
