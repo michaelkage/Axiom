@@ -16,11 +16,12 @@ The existing PostgreSQL migration establishes the job/event ledger, database-clo
 
 1. A trusted scheduler performs policy/admission and moves a job to ADMITTED; workers cannot promote arbitrary QUEUED jobs.
 2. A worker calls axiom_claim_next_job(worker_id, lease_ttl_ms). The database selects one eligible job with FOR UPDATE SKIP LOCKED, creates a monotonically numbered attempt, enforces one active attempt per worker, and acquires a database-clock lease in the same transaction. Expired attempt rows are marked interrupted before a replacement claim.
+3. The Rust PostgresCoordinator adapter now uses TLS, signs submissions and worker events with the existing HMAC ledger, verifies claimed contract digests, and revalidates tenant-scoped ledger chains. Worker lifecycle events are appended through axiom_append_worker_event, which locks the job then the lease, checks the fencing tuple and exact previous event hash, and permits only SANDBOX_CREATING, EXECUTING and OUTPUT_SEALED transitions. The worker obtains signing context through a narrow SECURITY DEFINER function instead of reading tenant tables directly.
 3. The worker heartbeats through axiom_heartbeat_attempt. Lease expiry is capped by the job deadline. Checkpoint and workspace fields are opaque object-storage URIs with strict byte limits.
 4. A worker records only its execution outcome through axiom_record_attempt_result. The function checks the exact attempt, lease ID, worker ID, fencing token, current expiry and job deadline while holding the lease row lock.
 5. Execution success is not job success. A trusted verifier must inspect sealed output and required test evidence, then append the appropriate signed ledger event and drive the lifecycle state machine. Commit, push and deployment remain separate policy-controlled promotions.
 
-The attempt table retains every attempt; a retry never overwrites the previous result. Fencing tokens increase across lease replacement, so a resumed or delayed worker cannot mutate current state.
+The attempt table retains every attempt; a retry never overwrites the previous result. Fencing tokens increase across lease replacement, so a resumed or delayed worker cannot mutate current state. The migration creates a non-login axiom_worker capability role with execute-only access to claim, event-context, heartbeat, lease-bound event and result functions; it has no direct SELECT access to tenant tables or unrestricted ledger append rights. Provision a dedicated worker login as a member of axiom_worker, separately from the trusted API login granted axiom_runtime.
 
 ## Render resource profile
 
@@ -44,9 +45,8 @@ Start with one worker process and one active job per process. Set a hard process
 
 ## Rollout order
 
-1. Apply and regression-test migrations 0001 and 0002 on a disposable PostgreSQL 15+ database.
-2. Implement the trusted PostgreSQL coordinator adapter in the Rust runtime, reusing the existing contract, event-signing, verification and authorization code.
-3. Expose a small authenticated HTTP API over that adapter; keep the local stdio host for desktop development.
-4. Add the Render worker loop with one active lease, durable object-store checkpoints and OmniRoute client configuration.
-5. Add client reconnect/event replay, pause/cancel/resume and approval UI.
-6. Only then enable unattended cloud jobs. Until all steps are complete, the cloud service is not production-ready.
+1. Apply and regression-test migrations 0001 and 0002 on a disposable PostgreSQL 15+ database; the Rust adapter and SQL contracts are implemented but not yet database-validated.
+2. Expose a small authenticated HTTP API over the trusted axiom_runtime adapter; keep the local stdio host for desktop development.
+3. Add the Render worker loop using the separate axiom_worker database identity, one active lease, durable object-store checkpoints and OmniRoute client configuration.
+4. Add client reconnect/event replay, pause/cancel/resume and approval UI.
+5. Only then enable unattended cloud jobs. Until all steps are complete, the cloud service is not production-ready.
