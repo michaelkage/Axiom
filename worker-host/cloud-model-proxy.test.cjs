@@ -5,16 +5,18 @@ const assert = require("node:assert/strict");
 const { createOmniRouteModelProxy, ALLOWED_PATHS, MAX_REQUEST_BYTES } = require("./cloud-model-proxy.cjs");
 
 test("model proxy rejects insecure, credentialed and non-v1 upstream URLs", () => {
-  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "http://models.example/v1", apiKey: "x".repeat(32) }));
-  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "https://user:pass@models.example/v1", apiKey: "x".repeat(32) }));
-  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "https://models.example/v2", apiKey: "x".repeat(32) }));
-  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "https://models.example:8443/v1", apiKey: "x".repeat(32) }));
+  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "http://models.example/v1", apiKey: "x".repeat(32), model: "test-model", tokenBudget: 120_000 }));
+  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "https://user:pass@models.example/v1", apiKey: "x".repeat(32), model: "test-model", tokenBudget: 120_000 }));
+  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "https://models.example/v2", apiKey: "x".repeat(32), model: "test-model", tokenBudget: 120_000 }));
+  assert.throws(() => createOmniRouteModelProxy({ baseUrl: "https://models.example:8443/v1", apiKey: "x".repeat(32), model: "test-model", tokenBudget: 120_000 }));
 });
 
 test("loopback model proxy requires its per-attempt bearer token and restricts routes", async t => {
   const proxy = createOmniRouteModelProxy({
     baseUrl: "https://models.example/v1",
     apiKey: "upstream-secret-key-value",
+    model: "test-model",
+    tokenBudget: 120_000,
   });
   const config = await proxy.start();
   t.after(() => proxy.stop());
