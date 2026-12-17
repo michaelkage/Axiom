@@ -1,6 +1,7 @@
 use native_tls::TlsConnector;
 use postgres::{types::Json, Client, Config, SslMode};
 use postgres_native_tls::MakeTlsConnector;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     str::FromStr,
@@ -23,7 +24,7 @@ const MAX_WORKER_ID_BYTES: usize = 128;
 const MAX_SUMMARY_BYTES: usize = 8_192;
 const MAX_OBJECT_URI_BYTES: usize = 2_048;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CloudClaim {
     pub job_id: Uuid,
     pub attempt_id: Uuid,
@@ -33,7 +34,8 @@ pub struct CloudClaim {
     pub lease: Lease,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AttemptResultStatus {
     ExecutionSucceeded,
     ExecutionFailed,
