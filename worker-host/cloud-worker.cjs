@@ -370,11 +370,12 @@ function createCloudWorker(options = {}) {
     heartbeatDeadline.unref?.();
 
     const appendEvent = async (eventType, nextState, payload) => {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Worker event payload must be an object.");
       await coordinator.call("worker.event", {
         lease: leaseRef.value,
         event_type: eventType,
         next_state: nextState,
-        payload,
+        payload: { ...payload, attempt_id: claim.attempt_id },
         occurred_at_ms: Date.now(),
       });
       lifecycle = nextState;
