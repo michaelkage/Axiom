@@ -136,3 +136,21 @@ test("rejects invalid worker timing and concurrency configuration", () => {
   assert.throws(() => createCloudWorker({ store, handleJob() {}, leaseSeconds: 2 }), /leaseSeconds/);
   assert.throws(() => createCloudWorker({ store, handleJob() {}, concurrency: 99 }), /concurrency/);
 });
+
+test("throwing observability callbacks cannot crash queue polling or change job outcome", async () => {
+  const store = fakeStore();
+  store.queue.push(job());
+  const worker = createCloudWorker({
+    store,
+    pollMs: 5,
+    heartbeatMs: 1000,
+    handleJob: async () => ({ result: "ok" }),
+    onEvent: () => { throw new Error("telemetry sink unavailable"); }
+  });
+  await worker.start();
+  await waitFor(() => store.calls.some(call => call[0] === "finish"));
+  await worker.stop();
+  const finish = store.calls.find(call => call[0] === "finish");
+  assert.equal(finish[3], "succeeded");
+  assert.deepEqual(finish[4], { result: "ok" });
+});
