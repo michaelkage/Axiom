@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+      - 'feat/**'
+      - 'fix/**'
   pull_request:
   workflow_dispatch:
 
@@ -61,6 +63,10 @@ jobs:
       - name: Run desktop host tests
         run: pnpm run test:desktop
 
+      - name: Install and test remote Worker Host
+        working-directory: worker-host
+        run: npm install --no-audit --no-fund && npm test
+
       - name: Install bundled runtime for end-to-end tests
         working-directory: desktop
         run: npm install --no-audit --no-fund
@@ -108,3 +114,40 @@ jobs:
           path: desktop/release/Axiom-Setup-*-x64.exe
           if-no-files-found: error
           retention-days: 7
+
+  worker-host-postgres-integration:
+    name: Worker Host PostgreSQL integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: axiom_test
+          POSTGRES_USER: axiom
+          POSTGRES_PASSWORD: axiom_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U axiom -d axiom_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Worker Host dependencies
+        working-directory: worker-host
+        run: npm install --no-audit --no-fund
+
+      - name: Apply migration and exercise real PostgreSQL lifecycle
+        working-directory: worker-host
+        env:
+          AXIOM_TEST_DATABASE_URL: postgresql://axiom:axiom_test_password@localhost:5432/axiom_test
+        run: npm run test:integration
