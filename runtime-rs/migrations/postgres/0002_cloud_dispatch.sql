@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS axiom_job_attempts (
 );
 CREATE INDEX IF NOT EXISTS axiom_attempts_job_idx ON axiom_job_attempts (job_id, attempt_number DESC);
 CREATE INDEX IF NOT EXISTS axiom_attempts_worker_active_idx ON axiom_job_attempts (worker_id, heartbeat_at DESC) WHERE finished_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS axiom_attempts_one_active_per_worker_idx ON axiom_job_attempts (worker_id) WHERE finished_at IS NULL;
 
 CREATE OR REPLACE FUNCTION axiom_claim_next_job(p_worker_id TEXT, p_lease_ttl_ms BIGINT)
 RETURNS TABLE (claimed_job_id UUID, attempt_id UUID, attempt_number INTEGER, contract_json JSONB, contract_hash CHAR(64), fencing_token BIGINT, lease_expires_at TIMESTAMPTZ)
@@ -26,6 +27,14 @@ DECLARE
 BEGIN
  IF p_worker_id IS NULL OR length(p_worker_id) NOT BETWEEN 1 AND 128 OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000 THEN
   RAISE EXCEPTION 'invalid worker claim request';
+ END IF;
+ UPDATE axiom_job_attempts AS attempt SET status='INTERRUPTED', finished_at=clock_timestamp(), heartbeat_at=clock_timestamp()
+ FROM axiom_worker_leases AS lease
+ WHERE lease.job_id=attempt.job_id AND lease.attempt_id=attempt.attempt_id
+ AND lease.lease_id=attempt.lease_id AND lease.fencing_token=attempt.fencing_token
+ AND lease.expires_at<=clock_timestamp() AND attempt.finished_at IS NULL;
+ IF EXISTS (SELECT 1 FROM axiom_job_attempts AS active_attempt WHERE active_attempt.worker_id=p_worker_id AND active_attempt.finished_at IS NULL) THEN
+  RAISE EXCEPTION 'worker already owns an active attempt';
  END IF;
  SELECT jobs.job_id, jobs.contract_json, jobs.contract_hash INTO v_job_id, v_contract, v_contract_hash
  FROM axiom_jobs AS jobs
@@ -52,7 +61,8 @@ CREATE OR REPLACE FUNCTION axiom_heartbeat_attempt(
 SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
 DECLARE v_expires_at TIMESTAMPTZ;
 BEGIN
- IF p_status NOT IN ('PROVISIONING','RUNNING')
+ IF p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000
+ OR p_status NOT IN ('PROVISIONING','RUNNING')
  OR (p_workspace_uri IS NOT NULL AND octet_length(p_workspace_uri)>2048)
  OR (p_checkpoint_uri IS NOT NULL AND octet_length(p_checkpoint_uri)>2048) THEN
   RAISE EXCEPTION 'invalid attempt heartbeat';
@@ -82,7 +92,8 @@ BEGIN
   RAISE EXCEPTION 'invalid attempt result';
  END IF;
  SELECT lease.* INTO v_lease FROM axiom_worker_leases AS lease WHERE lease.job_id=p_job_id FOR UPDATE;
- IF NOT FOUND OR v_lease.attempt_id IS DISTINCT FROM p_attempt_id
+ IF NOT FOUND THEN RAISE EXCEPTION 'lease lost; stale worker result rejected'; END IF;
+ IF v_lease.attempt_id IS DISTINCT FROM p_attempt_id
  OR v_lease.lease_id IS DISTINCT FROM p_lease_id OR v_lease.worker_id IS DISTINCT FROM p_worker_id
  OR v_lease.fencing_token IS DISTINCT FROM p_fencing_token OR v_lease.expires_at<=clock_timestamp()
  OR NOT EXISTS(SELECT 1 FROM axiom_jobs AS jobs WHERE jobs.job_id=p_job_id AND (jobs.expires_at IS NULL OR jobs.expires_at>clock_timestamp())) THEN
