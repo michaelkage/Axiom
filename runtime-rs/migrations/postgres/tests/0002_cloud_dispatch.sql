@@ -28,14 +28,14 @@ BEGIN
  jsonb_build_object('job_id',v_idem_job,'created_at_ms',1000,'expires_at_ms',4102444800000,'description','same task'),
  repeat('a',64)::char(64),TIMESTAMPTZ '2099-01-01 00:00:00+00',
  gen_random_uuid(),'{"event":"JOB_RECEIVED"}'::jsonb,convert_to('{"event":"JOB_RECEIVED"}','UTF8'),
- repeat('b',64)::char(64),repeat('c',64)::char(64),decode('01','hex'),'test-key',clock_timestamp()
+ repeat('b',64)::char(64),repeat('c',64)::char(64),decode(repeat('01',32),'hex'),'test-key',clock_timestamp()
  );
  SELECT * INTO v_idem_second FROM axiom_submit_job(
  v_idem_retry,'cloud-dispatch-test','stable-idempotency',
  jsonb_build_object('job_id',v_idem_retry,'created_at_ms',2000,'expires_at_ms',4102444800001,'description','same task'),
  repeat('d',64)::char(64),TIMESTAMPTZ '2100-01-01 00:00:00+00',
  gen_random_uuid(),'{"event":"JOB_RECEIVED"}'::jsonb,convert_to('{"event":"JOB_RECEIVED"}','UTF8'),
- repeat('e',64)::char(64),repeat('f',64)::char(64),decode('02','hex'),'test-key',clock_timestamp()
+ repeat('e',64)::char(64),repeat('f',64)::char(64),decode(repeat('02',32),'hex'),'test-key',clock_timestamp()
  );
  IF NOT v_idem_first.created OR v_idem_second.created
  OR v_idem_first.job_id IS DISTINCT FROM v_idem_second.job_id
@@ -62,7 +62,7 @@ BEGIN
  SELECT lease_id INTO v_lease_a FROM axiom_worker_leases WHERE job_id=v_a.claimed_job_id;
  PERFORM axiom_append_worker_event(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
  NULL,gen_random_uuid(),'WORKER_SANDBOX_STARTED','{"phase":"sandbox"}'::jsonb,
- convert_to('{"phase":"sandbox"}','UTF8'),repeat('c',64),repeat('d',64),decode('01','hex'),
+ convert_to('{"phase":"sandbox"}','UTF8'),repeat('c',64),repeat('d',64),decode(repeat('01',32),'hex'),
  'test-key',clock_timestamp(),'SANDBOX_CREATING');
  IF NOT EXISTS(SELECT 1 FROM axiom_jobs WHERE job_id=v_a.claimed_job_id AND state='SANDBOX_CREATING') THEN
   RAISE EXCEPTION 'lease-bound worker event did not advance the job lifecycle';
@@ -70,12 +70,12 @@ BEGIN
  SELECT event_hash INTO v_prev_hash FROM axiom_job_events WHERE job_id=v_a.claimed_job_id AND sequence=1;
  PERFORM axiom_append_worker_event(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
  v_prev_hash,gen_random_uuid(),'WORKER_EXECUTION_STARTED','{"phase":"execution"}'::jsonb,
- convert_to('{"phase":"execution"}','UTF8'),repeat('e',64),repeat('f',64),decode('01','hex'),
+ convert_to('{"phase":"execution"}','UTF8'),repeat('e',64),repeat('f',64),decode(repeat('01',32),'hex'),
  'test-key',clock_timestamp(),'EXECUTING');
  SELECT event_hash INTO v_prev_hash FROM axiom_job_events WHERE job_id=v_a.claimed_job_id AND sequence=2;
  PERFORM axiom_append_worker_event(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
  v_prev_hash,gen_random_uuid(),'WORKER_OUTPUT_SEALED','{"phase":"sealed"}'::jsonb,
- convert_to('{"phase":"sealed"}','UTF8'),repeat('1',64),repeat('2',64),decode('01','hex'),
+ convert_to('{"phase":"sealed"}','UTF8'),repeat('1',64),repeat('2',64),decode(repeat('01',32),'hex'),
  'test-key',clock_timestamp(),'OUTPUT_SEALED');
  SELECT lease_id INTO v_lease_b FROM axiom_worker_leases WHERE job_id=v_b.claimed_job_id;
  SELECT axiom_heartbeat_attempt(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,30000,'RUNNING',
@@ -104,7 +104,7 @@ BEGIN
  SELECT lease_id INTO v_lease_d FROM axiom_worker_leases WHERE job_id=v_job_d;
  PERFORM axiom_append_worker_event(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,
  NULL,gen_random_uuid(),'WORKER_SANDBOX_STARTED','{"phase":"sandbox"}'::jsonb,
- convert_to('{"phase":"sandbox"}','UTF8'),repeat('3',64),repeat('4',64),decode('01','hex'),
+ convert_to('{"phase":"sandbox"}','UTF8'),repeat('3',64),repeat('4',64),decode(repeat('01',32),'hex'),
  'test-key',clock_timestamp(),'SANDBOX_CREATING');
  PERFORM pg_sleep(1.1);
  IF NOT axiom_mark_expired_attempt_interrupted(v_d.claimed_job_id,v_d.attempt_id) THEN
@@ -117,7 +117,7 @@ BEGIN
  BEGIN
   PERFORM axiom_append_worker_event(v_c1.claimed_job_id,v_c1.attempt_id,v_c1.lease_id,'worker-test-c',v_c1.fencing_token,
   NULL,gen_random_uuid(),'WORKER_SANDBOX_STARTED','{"phase":"sandbox"}'::jsonb,
-  convert_to('{"phase":"sandbox"}','UTF8'),repeat('c',64),repeat('d',64),decode('01','hex'),
+  convert_to('{"phase":"sandbox"}','UTF8'),repeat('c',64),repeat('d',64),decode(repeat('01',32),'hex'),
   'test-key',clock_timestamp(),'SANDBOX_CREATING');
   RAISE EXCEPTION 'expired worker unexpectedly appended a lifecycle event';
  EXCEPTION WHEN OTHERS THEN
