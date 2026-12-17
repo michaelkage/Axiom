@@ -7,6 +7,7 @@ const crypto = require("node:crypto");
 const { isPublicAddress } = require("../desktop/network-policy-proxy.cjs");
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+const MAX_OUTPUT_TOKENS_PER_REQUEST = 8_192;
 const ALLOWED_PATHS = new Set([
   "/v1/chat/completions",
   "/v1/completions",
@@ -24,7 +25,11 @@ function constantTimeEqual(left, right) {
 function createOmniRouteModelProxy(options = {}) {
   const upstreamBase = options.baseUrl;
   const upstreamKey = options.apiKey;
-  if (typeof upstreamBase !== "string" || typeof upstreamKey !== "string" || upstreamKey.length < 16) {
+  const model = options.model;
+  const tokenBudget = options.tokenBudget;
+  if (typeof upstreamBase !== "string" || typeof upstreamKey !== "string" || upstreamKey.length < 16 ||
+      typeof model !== "string" || !/^[A-Za-z0-9._:/-]{1,160}$/.test(model) ||
+      !Number.isSafeInteger(tokenBudget) || tokenBudget < 1 || tokenBudget > 120_000) {
     throw new Error("OmniRoute model proxy requires a configured HTTPS endpoint and API key.");
   }
   const upstream = new URL(upstreamBase);
@@ -39,6 +44,7 @@ function createOmniRouteModelProxy(options = {}) {
   const agent = new https.Agent({ keepAlive: true, maxSockets: 4, maxFreeSockets: 2 });
   const sockets = new Set();
   let server = null;
+  let remainingTokens = tokenBudget;
 
   async function pinnedLookup() {
     const addresses = await dns.lookup(upstreamHost, { all: true, verbatim: true });
@@ -53,6 +59,21 @@ function createOmniRouteModelProxy(options = {}) {
     };
   }
 
+  async function readBoundedBody(req) {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > MAX_REQUEST_BYTES) {
+        const error = new Error("Model request exceeded the body limit.");
+        error.statusCode = 413;
+        throw error;
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, total);
+  }
+
   async function handle(req, res) {
     const local = new URL(req.url || "/", "http://127.0.0.1");
     if (!ALLOWED_PATHS.has(local.pathname) || local.search.length > 512) {
@@ -60,9 +81,10 @@ function createOmniRouteModelProxy(options = {}) {
       res.end();
       return;
     }
-    const methodAllowed = local.pathname === "/v1/models" ? req.method === "GET" : req.method === "POST";
+    const isModels = local.pathname === "/v1/models";
+    const methodAllowed = isModels ? req.method === "GET" : req.method === "POST";
     if (!methodAllowed) {
-      res.writeHead(405, { allow: local.pathname === "/v1/models" ? "GET" : "POST", "cache-control": "no-store" });
+      res.writeHead(405, { allow: isModels ? "GET" : "POST", "cache-control": "no-store" });
       res.end();
       return;
     }
@@ -73,11 +95,74 @@ function createOmniRouteModelProxy(options = {}) {
       res.end('{"error":"unauthorized"}');
       return;
     }
+    if (isModels) {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({
+        object: "list",
+        data: [{ id: model, object: "model", created: 0, owned_by: "omniroute" }],
+      }));
+      return;
+    }
     const contentLength = Number(req.headers["content-length"] || 0);
     if (contentLength > MAX_REQUEST_BYTES) {
+      req.resume();
       res.writeHead(413, { "cache-control": "no-store" });
       res.end();
       return;
+    }
+    if (req.headers["content-type"] && !String(req.headers["content-type"]).toLowerCase().includes("application/json")) {
+      req.resume();
+      res.writeHead(415, { "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
+    let bodyBuffer;
+    let body;
+    try {
+      bodyBuffer = await readBoundedBody(req);
+      body = JSON.parse(bodyBuffer.toString("utf8"));
+    } catch (error) {
+      res.writeHead(error.statusCode || 400, { "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        (body.model !== model && body.model !== "omniroute/" + model)) {
+      res.writeHead(403, { "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
+    if (local.pathname !== "/v1/embeddings") {
+      const isResponses = local.pathname === "/v1/responses";
+      if (isResponses && (body.max_tokens !== undefined || body.max_completion_tokens !== undefined)) {
+        res.writeHead(400, { "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      if (!isResponses && body.max_tokens !== undefined && body.max_completion_tokens !== undefined) {
+        res.writeHead(400, { "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      const field = isResponses ? "max_output_tokens" :
+        (body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens");
+      const requested = body[field] === undefined ? MAX_OUTPUT_TOKENS_PER_REQUEST : Number(body[field]);
+      if (!Number.isSafeInteger(requested) || requested < 1) {
+        res.writeHead(400, { "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      const allowed = Math.min(requested, MAX_OUTPUT_TOKENS_PER_REQUEST, remainingTokens);
+      if (allowed < 1) {
+        res.writeHead(429, { "retry-after": "60", "cache-control": "no-store" });
+        res.end();
+        return;
+      }
+      body[field] = allowed;
+      remainingTokens -= allowed;
+      bodyBuffer = Buffer.from(JSON.stringify(body));
     }
 
     let lookup;
@@ -92,10 +177,10 @@ function createOmniRouteModelProxy(options = {}) {
       authorization: "Bearer " + upstreamKey,
       accept: typeof req.headers.accept === "string" ? req.headers.accept : "application/json",
       "accept-encoding": "identity",
+      "content-type": "application/json",
+      "content-length": String(bodyBuffer.length),
       "user-agent": "Axiom-Cloud-Model-Proxy/1",
     };
-    if (typeof req.headers["content-type"] === "string") headers["content-type"] = req.headers["content-type"];
-    if (Number.isSafeInteger(contentLength) && contentLength > 0) headers["content-length"] = String(contentLength);
     if (typeof req.headers["x-request-id"] === "string") headers["x-request-id"] = req.headers["x-request-id"];
 
     const upstreamRequest = https.request({
@@ -119,28 +204,10 @@ function createOmniRouteModelProxy(options = {}) {
       res.writeHead(upstreamResponse.statusCode || 502, responseHeaders);
       upstreamResponse.pipe(res);
     });
-
-    let bytes = 0;
-    let oversized = false;
-    req.on("data", chunk => {
-      bytes += chunk.length;
-      if (bytes > MAX_REQUEST_BYTES && !oversized) {
-        oversized = true;
-        req.unpipe(upstreamRequest);
-        upstreamRequest.destroy();
-        if (!res.headersSent) {
-          res.writeHead(413, { "cache-control": "no-store" });
-          res.end();
-        }
-        req.resume();
-      }
-    });
-    req.once("aborted", () => upstreamRequest.destroy());
     res.once("close", () => {
       if (!res.writableFinished) upstreamRequest.destroy();
     });
     upstreamRequest.once("error", () => {
-      if (oversized) return;
       if (!res.headersSent) {
         res.writeHead(502, { "cache-control": "no-store" });
         res.end();
@@ -148,7 +215,7 @@ function createOmniRouteModelProxy(options = {}) {
         res.destroy();
       }
     });
-    req.pipe(upstreamRequest);
+    upstreamRequest.end(bodyBuffer);
   }
 
   return {
