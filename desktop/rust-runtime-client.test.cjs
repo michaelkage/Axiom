@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { PassThrough } = require("node:stream");
-const { createRustRuntimeClient, MAX_FRAME_BYTES } = require("./rust-runtime-client.cjs");
+const { createRustRuntimeClient, MAX_FRAME_BYTES, MAX_PENDING_REQUESTS } = require("./rust-runtime-client.cjs");
 
 function fakeChild() {
   const child = new EventEmitter();
@@ -80,4 +80,5 @@ test("Rust runtime client performs health, submit, get and graceful shutdown", a
 
 test("runtime client exports the shared protocol frame bound", () => {
   assert.equal(MAX_FRAME_BYTES, 1024 * 1024);
+  assert.equal(MAX_PENDING_REQUESTS, 64);
 });
