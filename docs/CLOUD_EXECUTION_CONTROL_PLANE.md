@@ -68,5 +68,5 @@ Keep the API stateless and the worker single-concurrency. Do not add an in-memor
 3. Provision separate API and worker database logins. Grant the worker login membership in axiom_worker only; do not reuse the API login.
 4. Build and deploy the coordinator binary with the Node API and worker services. Configure OmniRoute HTTPS credentials, exact allowed hosts, tenant/API token and the attached worker disk.
 5. Implement and validate the OS sandbox executor and direct-egress restrictions before enabling any untrusted model-generated shell execution.
-6. Add durable shared object storage, verified checkpoint restoration, independent reviewer loop, scheduler/retry reconciliation, event streaming, cancel/pause/resume and client controls.
+6. Add durable shared object storage, verified checkpoint restoration, independent reviewer loop, event streaming, cancel/pause/resume and client controls.
 7. Only after all checks pass enable unattended cloud jobs. This branch is an implementation milestone, not a production-ready deployment.
