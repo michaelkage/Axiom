@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS axiom_job_attempts (
  checkpoint_uri TEXT CHECK (checkpoint_uri IS NULL OR octet_length(checkpoint_uri) <= 2048),
  UNIQUE (job_id, attempt_number), UNIQUE (job_id, attempt_id)
 );
+ALTER TABLE axiom_job_attempts ADD COLUMN IF NOT EXISTS tokens_reserved BIGINT NOT NULL DEFAULT 0 CHECK (tokens_reserved >= 0);
 -- Cloud API retries may generate a fresh job UUID and timestamps for the
 -- same idempotency key. Compare stable contract intent, not envelope metadata.
 CREATE OR REPLACE FUNCTION axiom_submit_job(
