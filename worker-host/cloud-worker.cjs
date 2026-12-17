@@ -273,7 +273,8 @@ function createCloudWorker(options = {}) {
       if (!Array.isArray(claim.contract.isolation?.network?.allowlist) || !claim.contract.isolation.network.allowlist.includes(gateway.hostname.toLowerCase())) {
         throw new Error("OmniRoute host is not present in the job network allowlist.");
       }
-\n      await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
+
+      await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
         base_commit: baseCommit,
         repository_host: new URL(task.repositoryUrl).hostname,
         branch: task.branch,
