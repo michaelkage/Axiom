@@ -51,6 +51,34 @@ test("Neon ledger migration and execution lifecycle work on real PostgreSQL", {
     assert.equal(await store.finish(first.id, first.lease_token, "succeeded", { summary: "integration passed" }), true);
     assert.equal(await store.finish(first.id, first.lease_token, "succeeded", { summary: "stale retry" }), false);
 
+    const recoveryRun = await store.createRun({ ...input, idempotencyKey: "integration-run-recovery" });
+    const expired = await store.claimNextJob("integration-worker-expired", 60);
+    assert.ok(expired);
+    assert.equal(expired.run_id, recoveryRun.id);
+    await pool.query(
+      "UPDATE axiom_cloud.jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+      [expired.id]
+    );
+    const reclaimed = await store.claimNextJob("integration-worker-reclaimed", 60);
+    assert.ok(reclaimed);
+    assert.equal(reclaimed.id, expired.id);
+    assert.notEqual(reclaimed.lease_token, expired.lease_token);
+    assert.equal(await store.heartbeat(expired.id, expired.lease_token, 60), false);
+    assert.equal(await store.finish(expired.id, expired.lease_token, "succeeded", { summary: "stale" }), false);
+    assert.equal(await store.finish(reclaimed.id, reclaimed.lease_token, "succeeded", { summary: "recovered" }), true);
+
+    const concurrentA = await store.createRun({ ...input, idempotencyKey: "integration-concurrent-a" });
+    const concurrentB = await store.createRun({ ...input, idempotencyKey: "integration-concurrent-b" });
+    const claims = await Promise.all([
+      store.claimNextJob("integration-concurrent-worker-a", 60),
+      store.claimNextJob("integration-concurrent-worker-b", 60)
+    ]);
+    assert.ok(claims[0] && claims[1]);
+    assert.notEqual(claims[0].id, claims[1].id);
+    assert.deepEqual(new Set(claims.map(item => item.run_id)), new Set([concurrentA.id, concurrentB.id]));
+    assert.equal(await store.finish(claims[0].id, claims[0].lease_token, "succeeded", { summary: "claimed once" }), true);
+    assert.equal(await store.finish(claims[1].id, claims[1].lease_token, "succeeded", { summary: "claimed once" }), true);
+
     const stopRun = await store.createRun({ ...input, idempotencyKey: "integration-run-stop" });
     const stopJob = await store.claimNextJob("integration-worker-stop", 60);
     assert.ok(stopJob);
