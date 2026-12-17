@@ -1,0 +1,151 @@
+"use strict";
+
+const crypto = require("node:crypto");
+
+function requiredString(value, label, max = 4096) {
+  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > max) {
+    throw new TypeError(label + " must be a non-empty string no larger than " + max + " bytes.");
+  }
+  return value;
+}
+
+function createNeonExecutionStore(options = {}) {
+  const pool = options.pool;
+  if (!pool || typeof pool.query !== "function" || typeof pool.connect !== "function") {
+    throw new TypeError("A PostgreSQL-compatible pool is required.");
+  }
+
+  async function transaction(work) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await work(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch {}
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  return {
+    async createRun(input) {
+      const ownerId = requiredString(input.ownerId, "ownerId", 256);
+      const projectId = requiredString(input.projectId, "projectId", 256);
+      const repositoryUrl = requiredString(input.repositoryUrl, "repositoryUrl", 2048);
+      const baseBranch = requiredString(input.baseBranch, "baseBranch", 200);
+      const objective = requiredString(input.objective, "objective", 32768);
+      const idempotencyKey = requiredString(input.idempotencyKey, "idempotencyKey", 128);
+      const maxIterations = Number.isInteger(input.maxIterations) ? input.maxIterations : 25;
+      if (maxIterations < 1 || maxIterations > 500) throw new RangeError("maxIterations must be between 1 and 500.");
+      const maxCostMicrousd = Number.isSafeInteger(input.maxCostMicrousd) ? input.maxCostMicrousd : 0;
+      if (maxCostMicrousd < 0) throw new RangeError("maxCostMicrousd cannot be negative.");
+      return transaction(async client => {
+        const existing = await client.query(
+          "SELECT id, status, created_at FROM axiom_cloud.runs WHERE owner_id = $1 AND metadata->>'idempotency_key' = $2 LIMIT 1",
+          [ownerId, idempotencyKey]
+        );
+        if (existing.rows[0]) return { ...existing.rows[0], duplicate: true };
+        const inserted = await client.query(
+          "INSERT INTO axiom_cloud.runs(owner_id, project_id, repository_url, base_branch, objective, status, max_iterations, max_cost_microusd, metadata) VALUES ($1,$2,$3,$4,$5,'active',$6,$7,jsonb_build_object('idempotency_key',$8)) RETURNING id, status, created_at",
+          [ownerId, projectId, repositoryUrl, baseBranch, objective, maxIterations, maxCostMicrousd, idempotencyKey]
+        );
+        const run = inserted.rows[0];
+        await client.query(
+          "INSERT INTO axiom_cloud.jobs(run_id,idempotency_key,kind,status,iteration,task_key,title,prompt,input) VALUES ($1,$2,'plan','queued',0,'initial-plan','Plan objective',$3,$4::jsonb)",
+          [run.id, "initial-plan:" + idempotencyKey, objective, JSON.stringify({ repositoryUrl, baseBranch, projectId })]
+        );
+        await client.query(
+          "INSERT INTO axiom_cloud.run_events(run_id,event_id,event_type,payload) VALUES ($1,$2,'run.created',$3::jsonb)",
+          [run.id, crypto.randomUUID(), JSON.stringify({ projectId, maxIterations })]
+        );
+        return { ...run, duplicate: false };
+      });
+    },
+
+    async claimNextJob(workerId, leaseSeconds = 90) {
+      requiredString(workerId, "workerId", 200);
+      const result = await pool.query(
+        "SELECT * FROM axiom_cloud.claim_next_job($1,$2)",
+        [workerId, leaseSeconds]
+      );
+      return result.rows[0] || null;
+    },
+
+    async markRunning(jobId, leaseToken) {
+      const result = await pool.query(
+        "UPDATE axiom_cloud.jobs SET status='running',updated_at=now() WHERE id=$1 AND lease_token=$2 AND status='leased' AND lease_expires_at>now() RETURNING id",
+        [jobId, leaseToken]
+      );
+      return result.rowCount === 1;
+    },
+
+    async heartbeat(jobId, leaseToken, leaseSeconds = 90) {
+      const result = await pool.query(
+        "SELECT axiom_cloud.heartbeat_job($1,$2,$3) AS renewed",
+        [jobId, leaseToken, leaseSeconds]
+      );
+      return result.rows[0]?.renewed === true;
+    },
+
+    async finish(jobId, leaseToken, status, result = null, error = null) {
+      const response = await pool.query(
+        "SELECT axiom_cloud.finish_job($1,$2,$3,$4::jsonb,$5::jsonb) AS accepted",
+        [jobId, leaseToken, status, result === null ? null : JSON.stringify(result), error === null ? null : JSON.stringify(error)]
+      );
+      return response.rows[0]?.accepted === true;
+    },
+
+    async appendEvent(runId, eventType, payload = {}, jobId = null, eventId = crypto.randomUUID()) {
+      requiredString(eventType, "eventType", 120);
+      const result = await pool.query(
+        "INSERT INTO axiom_cloud.run_events(run_id,job_id,event_id,event_type,payload) VALUES ($1,$2,$3,$4,$5::jsonb) ON CONFLICT(run_id,event_id) DO NOTHING RETURNING sequence",
+        [runId, jobId, eventId, eventType, JSON.stringify(payload)]
+      );
+      return result.rows[0]?.sequence ?? null;
+    },
+
+    async saveCheckpoint(input) {
+      const result = await pool.query(
+        "INSERT INTO axiom_cloud.checkpoints(run_id,job_id,iteration,checkpoint_type,repository_commit,branch_name,workspace_ref,state) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) RETURNING id,created_at",
+        [input.runId, input.jobId || null, input.iteration, requiredString(input.checkpointType, "checkpointType", 80), input.repositoryCommit || null, input.branchName || null, input.workspaceRef || null, JSON.stringify(input.state || {})]
+      );
+      return result.rows[0];
+    },
+
+    async requestStop(runId, ownerId) {
+      const result = await pool.query(
+        "UPDATE axiom_cloud.runs SET stop_requested=true,status='cancelled',updated_at=now(),completed_at=now() WHERE id=$1 AND owner_id=$2 AND status NOT IN ('completed','failed','cancelled') RETURNING id",
+        [runId, ownerId]
+      );
+      if (result.rowCount) await this.appendEvent(runId, "run.stop_requested", {});
+      return result.rowCount === 1;
+    },
+
+    async close() {
+      if (options.ownsPool && typeof pool.end === "function") await pool.end();
+    }
+  };
+}
+
+function createNeonPoolFromEnvironment(env = process.env) {
+  const connectionString = env.NEON_DATABASE_URL;
+  if (typeof connectionString !== "string" || !connectionString.trim()) {
+    throw new Error("NEON_DATABASE_URL is required for the Neon execution store.");
+  }
+  const { Pool } = require("pg");
+  return new Pool({
+    connectionString,
+    max: Number.isInteger(Number(env.NEON_POOL_MAX)) ? Math.max(1, Math.min(20, Number(env.NEON_POOL_MAX))) : 5,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+    allowExitOnIdle: false,
+    ssl: env.NEON_SSL_REJECT_UNAUTHORIZED === "false"
+      ? { rejectUnauthorized: false }
+      : { rejectUnauthorized: true }
+  });
+}
+
+module.exports = { createNeonExecutionStore, createNeonPoolFromEnvironment };
