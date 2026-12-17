@@ -24,7 +24,7 @@ const MAX_WORKER_ID_BYTES: usize = 128;
 const MAX_SUMMARY_BYTES: usize = 8_192;
 const MAX_OBJECT_URI_BYTES: usize = 2_048;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CloudClaim {
     pub job_id: Uuid,
     pub attempt_id: Uuid,
@@ -126,7 +126,7 @@ impl PostgresCoordinator {
                 &expires_at,
                 &event_id,
                 &payload_json,
-                &event_payload.as_slice(),
+                &event_payload[..],
                 &event.payload_digest,
                 &event.event_hash,
                 &signature,
@@ -376,8 +376,10 @@ fn system_time_from_millis(value: i64) -> RuntimeResult<SystemTime> {
 
 fn millis_from_system_time(value: SystemTime) -> RuntimeResult<i64> {
     let millis = match value.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i128::from(duration.as_millis() as u64),
-        Err(error) => -i128::from(error.duration().as_millis() as u64),
+        Ok(duration) => i128::try_from(duration.as_millis())
+            .map_err(|_| RuntimeError::Integrity("database timestamp is outside the supported range".into()))?,
+        Err(error) => -i128::try_from(error.duration().as_millis())
+            .map_err(|_| RuntimeError::Integrity("database timestamp is outside the supported range".into()))?,
     };
     i64::try_from(millis)
         .map_err(|_| RuntimeError::Integrity("database timestamp is outside the supported range".into()))
