@@ -14,7 +14,6 @@ function delay(ms, signal) {
     const timer = setTimeout(resolve, ms);
     const abort = () => { clearTimeout(timer); reject(Object.assign(new Error("Aborted"), { name: "AbortError" })); };
     signal?.addEventListener("abort", abort, { once: true });
-    timer.unref?.();
   });
 }
 
@@ -133,7 +132,7 @@ function createCloudWorker(options = {}) {
         claimed = true;
         if (!job.id || !job.lease_token) {
           onEvent({ type: "queue.invalid_claim", workerId });
-          continue;
+          break;
         }
         void execute(job);
       }
