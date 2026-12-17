@@ -409,7 +409,7 @@ mod tests {
         ).unwrap();
         let target = TestTarget(std::sync::Mutex::new("rev-1".into()));
 
-        let receipt = commit_verified_with_approval(
+        let receipt = commit_verified_with_approval_at(
             &target, &nonce_store, &proof, &verifier_key, Some(&approval_key), &request, 50,
         ).unwrap();
         assert_eq!(receipt.previous_revision, "rev-1");
