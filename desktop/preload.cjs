@@ -32,6 +32,11 @@ contextBridge.exposeInMainWorld("axiomDesktop", Object.freeze({
     setEnabled: request => ipcRenderer.invoke("axiom:mcp-enable", request),
     remove: id => ipcRenderer.invoke("axiom:mcp-remove", id)
   }),
+  executionRuntime: Object.freeze({
+    health: () => ipcRenderer.invoke("axiom:execution-runtime-health"),
+    submit: contract => ipcRenderer.invoke("axiom:execution-job-submit", contract),
+    get: jobId => ipcRenderer.invoke("axiom:execution-job-get", jobId)
+  }),
   telemetry: Object.freeze({ snapshot: () => ipcRenderer.invoke("axiom:telemetry-snapshot") }),
   omniRoute: Object.freeze({
     status: () => ipcRenderer.invoke("axiom:omniroute-status"),

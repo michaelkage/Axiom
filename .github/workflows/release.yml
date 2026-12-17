@@ -28,6 +28,9 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -41,6 +44,9 @@ jobs:
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Build native Rust execution runtime
+        run: cargo build --manifest-path runtime-rs/Cargo.toml --release
 
       - name: Build Axiom desktop UI
         run: pnpm run build:webview
@@ -61,6 +67,7 @@ jobs:
         run: |
           node --check desktop/main.cjs
           node --check desktop/preload.cjs
+          node --check desktop/rust-runtime-client.cjs
           node --check desktop/filesystem.cjs
           node --check desktop/project-store.cjs
           node --check desktop/project-memory.cjs
@@ -122,6 +129,7 @@ jobs:
           $runtimeReady = $false
           $rendererReady = $false
           $uiMounted = $false
+          $rustRuntimeReady = $false
           do {
             $app.Refresh()
             if ($app.HasExited) {
@@ -142,7 +150,7 @@ jobs:
           } while ((Get-Date) -lt $deadline)
           if (-not $runtimeReady) { throw "Installed Axiom did not confirm the local runtime became ready within 60 seconds. $log" }
           if (-not $rendererReady) { throw "Installed Axiom did not confirm that the standalone UI loaded within 60 seconds. $log" }
-          if (-not $uiMounted) { throw "Installed Axiom renderer loaded, but the Axiom UI did not mount within 60 seconds. $log" }
+          if (-not $uiMounted) { throw "Installed Axiom renderer loaded, but the Axiom UI did not mount within 60 seconds. $log" }\n          if (-not $rustRuntimeReady) { throw "Installed Axiom did not confirm the Rust execution sidecar became ready within 60 seconds. $log" }
           try { & taskkill.exe /pid $app.Id /t /f | Out-Null } catch {}
           $app.WaitForExit(10000) | Out-Null
 

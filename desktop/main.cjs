@@ -9,6 +9,7 @@ const { createProjectStore } = require("./project-store.cjs");
 const { createProjectMemoryStore } = require("./project-memory.cjs");
 const { detectQualityGatePresets } = require("./quality-gate-presets.cjs");
 const { createSecureStorage } = require("./secure-storage.cjs");
+const { createRustRuntimeClient } = require("./rust-runtime-client.cjs");
 const { createDeploymentManager } = require("./deployment-provider.cjs");
 const { createDeploymentHistoryStore } = require("./deployment-history.cjs");
 const { validateRemoteWorkerConfig, createRemoteWorkerHostClient } = require("./remote-worker-host-client.cjs");
@@ -46,6 +47,7 @@ const { validateRemoteWorkspaceRequest, restoreRemoteWorkspaceJob, recoverInterr
 const execFileAsync = promisify(execFile);
 let selectedWorkspace;
 let runtimeProcess;
+let rustExecutionRuntime;
 let terminalRunner;
 let omniRouteManager;
 let mcpManager;
@@ -1519,6 +1521,30 @@ ipcMain.handle("axiom:security-policy-update", async (event, request) => {
   }
 });
 
+ipcMain.handle("axiom:execution-runtime-health", async event => {
+  if (!trustedRenderer(event)) throw new Error("Untrusted renderer.");
+  if (!rustExecutionRuntime || !rustExecutionRuntime.isReady()) return { available: false, status: "unavailable" };
+  try { return { available: true, ...(await rustExecutionRuntime.health()) }; }
+  catch (error) { return { available: false, status: "error", message: redactSecrets(error.message).slice(0, 300) }; }
+});
+
+ipcMain.handle("axiom:execution-job-submit", async (event, contract) => {
+  if (!trustedRenderer(event)) throw new Error("Untrusted renderer.");
+  if (!rustExecutionRuntime || !rustExecutionRuntime.isReady()) throw new Error("The durable Rust execution runtime is unavailable in this build.");
+  if (!contract || typeof contract !== "object" || Array.isArray(contract)) throw new TypeError("A job contract object is required.");
+  if (Buffer.byteLength(JSON.stringify(contract), "utf8") > 256 * 1024) throw new Error("Job contract exceeds the 256 KiB host limit.");
+  const result = await rustExecutionRuntime.submit(contract);
+  currentSecurityAuditStore().record({ action: "execution.job.submit", decision: "allow", reason: "Job contract persisted by the Rust execution kernel; no command execution is exposed by this host API.", projectId: selectedWorkspace ? require("node:crypto").createHash("sha256").update(path.resolve(selectedWorkspace)).digest("hex").slice(0, 40) : null, resource: "job:" + String(result.id || "unknown") });
+  return result;
+});
+
+ipcMain.handle("axiom:execution-job-get", async (event, jobId) => {
+  if (!trustedRenderer(event)) throw new Error("Untrusted renderer.");
+  if (!rustExecutionRuntime || !rustExecutionRuntime.isReady()) throw new Error("The durable Rust execution runtime is unavailable in this build.");
+  if (typeof jobId !== "string" || !/^[0-9a-f-]{36}$/i.test(jobId)) throw new TypeError("A valid job UUID is required.");
+  return rustExecutionRuntime.get(jobId);
+});
+
 ipcMain.handle("axiom:telemetry-snapshot", event => {
   if (!trustedRenderer(event)) throw new Error("Untrusted renderer.");
   return executionTelemetry.snapshot();
@@ -2557,6 +2583,17 @@ app.whenReady().then(async () => {
   await restoreRemoteWorkspaceJobs();
   omniRouteManager = createOmniRouteManager({ userDataPath: app.getPath("userData"), safeStorage, getNetworkEnvironment: () => runtimeNetworkProxy ? runtimeNetworkProxy.environment() : {} });
   mcpManager = createMcpManager({ userDataPath: app.getPath("userData"), safeStorage });
+  rustExecutionRuntime = createRustRuntimeClient({
+    app,
+    secureStore: currentSecureCredentialStore(),
+    onDiagnostic: message => { void appendRuntimeLog("[Rust execution runtime] " + redactSecrets(message).slice(0, 1500)); }
+  });
+  try {
+    const health = await rustExecutionRuntime.start();
+    await appendRuntimeLog("Rust execution runtime ready: protocol=" + health.protocol + " version=" + health.runtime_version + ".");
+  } catch (error) {
+    await appendRuntimeLog("Rust execution runtime unavailable; desktop startup will continue in degraded mode: " + redactSecrets(error.message).slice(0, 500));
+  }
   const { Menu } = require("electron");
   const menu = Menu.buildFromTemplate([
     { label: "File", submenu: [
@@ -2587,9 +2624,9 @@ app.on("before-quit", event => {
   isQuitting = true;
   if (shutdownStarted) return;
   shutdownStarted = true;
-  if ((runtimeProcess && runtimeProcess.exitCode === null) || (terminalRunner && terminalRunner.activeCount() > 0) || (omniRouteManager && omniRouteManager.ownsProcess())) {
+  if ((runtimeProcess && runtimeProcess.exitCode === null) || (rustExecutionRuntime && rustExecutionRuntime.isReady()) || (terminalRunner && terminalRunner.activeCount() > 0) || (omniRouteManager && omniRouteManager.ownsProcess())) {
     event.preventDefault();
-    void Promise.allSettled([terminalRunner ? terminalRunner.stopAll() : Promise.resolve(), stopRuntime(), omniRouteManager ? omniRouteManager.stop() : Promise.resolve()]).finally(() => app.quit());
+    void Promise.allSettled([terminalRunner ? terminalRunner.stopAll() : Promise.resolve(), stopRuntime(), rustExecutionRuntime ? rustExecutionRuntime.stop() : Promise.resolve(), omniRouteManager ? omniRouteManager.stop() : Promise.resolve()]).finally(() => app.quit());
   }
 });
 app.on("window-all-closed", () => {

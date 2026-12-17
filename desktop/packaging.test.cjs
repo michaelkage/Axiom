@@ -18,6 +18,10 @@ test("macOS packaging defines Intel and Apple Silicon DMG and ZIP targets", () =
   assert.equal(desktop.build.mac.entitlements, "build/entitlements.mac.plist");
   assert.ok(desktop.build.files.includes("secure-storage.cjs"), "The Electron credential vault must ship inside the app.");
   assert.ok(desktop.build.files.includes("worker-security-audit.cjs"), "The OS-keyed worker audit host must ship inside the app.");
+  assert.ok(desktop.build.files.includes("rust-runtime-client.cjs"), "The Rust sidecar supervisor must ship inside the app.");
+  assert.ok(desktop.build.extraResources.some(resource => resource.from === "../runtime-rs/target/release" && resource.to === "axiom-runtime"), "The native Rust runtime must be packaged as an external resource.");
+  assert.match(desktop.scripts["pre-dist"], /cargo build --manifest-path \.\.\/runtime-rs\/Cargo\.toml --release/);
+  assert.match(desktop.scripts["pre-dist:dir"], /cargo build --manifest-path \.\.\/runtime-rs\/Cargo\.toml --release/);
 });
 
 test("macOS release workflow builds both architectures and accepts signing credentials", () => {

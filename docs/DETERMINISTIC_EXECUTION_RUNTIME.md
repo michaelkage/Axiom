@@ -10,6 +10,12 @@ Models and plugins are untrusted planners/executors. They cannot modify contract
 
 The implementation lives in `runtime-rs/` and currently provides versioned job contracts, schema-v1 deterministic digests, lifecycle transition validation, SQLite WAL persistence, idempotent submission, signed HMAC event chains, worker lease fencing (including deadline-bounded acquisition/renewal and exact-owner cleanup), trigger/resource admission, content-addressed artifact manifests, deterministic verifier interfaces, signed output-bound verification proofs, and commit authorization checks. The verification proof binds the contract's commit mode; human approval is a separate expiring signature bound to the exact job, attempt, contract, output digest and target base revision.
 
+## Host protocol foundation
+
+The Rust package now includes an `axiom-runtime serve --stdio` executable exposing a bounded newline-delimited JSON-RPC 2.0 protocol. It currently supports health discovery, durable job submission and job snapshot lookup. The host supplies a private SQLite path and a signing key sourced from protected OS credential storage through environment variables. Request frames are capped at 1 MiB, protocol responses are isolated on stdout, and diagnostics are sent to stderr.
+
+The Electron main process now supervises the executable as a child process, sources the signing key from OS-backed credential storage, places its database in private application user data, and exposes health, durable submission and lookup through trusted preload IPC. Desktop packaging builds the native binary with Cargo and installs it outside ASAR. This is still not a complete execution engine: lifecycle/event streaming, scheduler orchestration, worker execution, approval UI and privileged-operation wiring remain outstanding.
+
 ## Authority and consistency
 
 The local SQLite implementation is authoritative only for one runtime process. A process-local mutex serializes access inside that process; SQLite transactions protect persisted state. A future PostgreSQL adapter must use database-enforced conditional updates/row locks and a shared coordinator clock. A process-local mutex is never a distributed lock.

@@ -37,6 +37,7 @@ jobs:
             electron_arch: arm64
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: package.json
@@ -45,6 +46,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: cargo build --manifest-path runtime-rs/Cargo.toml --release
       - run: pnpm run build:webview
       - run: pnpm exec tsc -p tsconfig.webview.json
       - name: Install desktop packaging dependencies
@@ -87,6 +89,7 @@ jobs:
         target: [AppImage, deb, rpm]
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: pnpm/action-setup@v4
         with:
           package_json_file: package.json
@@ -95,6 +98,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: cargo build --manifest-path runtime-rs/Cargo.toml --release
       - run: pnpm run build:webview
       - run: pnpm exec tsc -p tsconfig.webview.json
       - name: Install Linux packaging prerequisites
