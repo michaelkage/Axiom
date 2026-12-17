@@ -145,26 +145,46 @@ CREATE OR REPLACE FUNCTION axiom_record_attempt_result(
  p_status TEXT,p_exit_code INTEGER,p_summary TEXT,p_checkpoint_uri TEXT DEFAULT NULL
 ) RETURNS BOOLEAN
 SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
-DECLARE v_lease RECORD;
+DECLARE
+ v_lease RECORD; v_job_state TEXT; v_current_attempt UUID; v_job_expiry TIMESTAMPTZ;
 BEGIN
- IF p_status NOT IN ('EXECUTION_SUCCEEDED','EXECUTION_FAILED','CANCELLED','INTERRUPTED')
+ IF p_status NOT IN ('EXECUTION_SUCCEEDED','EXECUTION_FAILED','CANCELLED')
  OR (p_summary IS NOT NULL AND octet_length(p_summary)>8192)
  OR (p_checkpoint_uri IS NOT NULL AND octet_length(p_checkpoint_uri)>2048) THEN
   RAISE EXCEPTION 'invalid attempt result';
  END IF;
- SELECT lease.* INTO v_lease FROM axiom_worker_leases AS lease WHERE lease.job_id=p_job_id FOR UPDATE;
- IF NOT FOUND THEN RAISE EXCEPTION 'lease lost; stale worker result rejected'; END IF;
- IF v_lease.attempt_id IS DISTINCT FROM p_attempt_id
+
+ SELECT state,current_attempt_id,expires_at INTO v_job_state,v_current_attempt,v_job_expiry
+ FROM axiom_jobs WHERE job_id=p_job_id FOR UPDATE;
+ IF NOT FOUND OR v_current_attempt IS DISTINCT FROM p_attempt_id
+ OR (v_job_expiry IS NOT NULL AND v_job_expiry<=clock_timestamp()) THEN
+  RAISE EXCEPTION 'job or attempt is no longer current';
+ END IF;
+
+ SELECT lease.* INTO v_lease FROM axiom_worker_leases AS lease
+ WHERE lease.job_id=p_job_id FOR UPDATE;
+ IF NOT FOUND OR v_lease.attempt_id IS DISTINCT FROM p_attempt_id
  OR v_lease.lease_id IS DISTINCT FROM p_lease_id OR v_lease.worker_id IS DISTINCT FROM p_worker_id
- OR v_lease.fencing_token IS DISTINCT FROM p_fencing_token OR v_lease.expires_at<=clock_timestamp()
- OR NOT EXISTS(SELECT 1 FROM axiom_jobs AS jobs WHERE jobs.job_id=p_job_id AND (jobs.expires_at IS NULL OR jobs.expires_at>clock_timestamp())) THEN
+ OR v_lease.fencing_token IS DISTINCT FROM p_fencing_token OR v_lease.expires_at<=clock_timestamp() THEN
   RAISE EXCEPTION 'lease lost; stale worker result rejected';
  END IF;
+
+ IF (p_status='EXECUTION_SUCCEEDED' AND v_job_state<>'OUTPUT_SEALED')
+ OR (p_status='EXECUTION_FAILED' AND v_job_state NOT IN ('SANDBOX_CREATING','EXECUTING'))
+ OR (p_status='CANCELLED' AND v_job_state<>'CANCEL_REQUESTED') THEN
+  RAISE EXCEPTION 'attempt result does not match the job lifecycle state';
+ END IF;
+
  UPDATE axiom_job_attempts SET status=p_status,finished_at=clock_timestamp(),heartbeat_at=clock_timestamp(),
  exit_code=p_exit_code,summary=p_summary,checkpoint_uri=COALESCE(p_checkpoint_uri,checkpoint_uri)
  WHERE job_id=p_job_id AND attempt_id=p_attempt_id AND lease_id=p_lease_id
  AND worker_id=p_worker_id AND fencing_token=p_fencing_token AND finished_at IS NULL;
  IF NOT FOUND THEN RAISE EXCEPTION 'attempt is already terminal or does not exist'; END IF;
+
+ UPDATE axiom_worker_leases SET expires_at=LEAST(expires_at,clock_timestamp())
+ WHERE job_id=p_job_id AND attempt_id=p_attempt_id AND lease_id=p_lease_id
+ AND worker_id=p_worker_id AND fencing_token=p_fencing_token;
+ IF NOT FOUND THEN RAISE EXCEPTION 'lease ownership changed while recording result'; END IF;
  RETURN TRUE;
 END;
 $$;
