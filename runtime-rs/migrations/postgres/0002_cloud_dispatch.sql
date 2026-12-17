@@ -297,7 +297,9 @@ BEGIN
  END IF;
  SELECT attempt.* INTO v_attempt FROM axiom_job_attempts AS attempt
  WHERE attempt.job_id=p_job_id AND attempt.attempt_id=p_attempt_id FOR UPDATE;
- IF NOT FOUND OR v_attempt.finished_at IS NOT NULL OR v_attempt.status NOT IN ('PROVISIONING','RUNNING') THEN
+ IF NOT FOUND OR v_attempt.finished_at IS NOT NULL OR v_attempt.status NOT IN ('PROVISIONING','RUNNING')
+ OR v_attempt.worker_id IS DISTINCT FROM p_worker_id OR v_attempt.lease_id IS DISTINCT FROM p_lease_id
+ OR v_attempt.fencing_token IS DISTINCT FROM p_fencing_token THEN
   RAISE EXCEPTION 'attempt cannot reserve model tokens';
  END IF;
  v_budget := (v_contract->'budget'->>'max_tokens')::BIGINT;
