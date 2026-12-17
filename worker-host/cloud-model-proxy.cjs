@@ -12,7 +12,6 @@ const ALLOWED_PATHS = new Set([
   "/v1/chat/completions",
   "/v1/completions",
   "/v1/responses",
-  "/v1/embeddings",
   "/v1/models",
 ]);
 
