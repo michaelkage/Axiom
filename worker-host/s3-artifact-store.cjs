@@ -138,7 +138,42 @@ function createS3ArtifactStore(options = {}) {
     };
   }
 
-  return { put };
+  async function get(uriValue, expectedDigest, maxBytes = MAX_OBJECT_BYTES) {
+    if (typeof uriValue !== "string" || !uriValue.startsWith("s3://")) {
+      throw new Error("Artifact reference must use the configured S3 bucket.");
+    }
+    let uri;
+    try { uri = new URL(uriValue); } catch { throw new Error("Artifact reference is invalid."); }
+    if (uri.protocol !== "s3:" || uri.hostname !== bucket || uri.username || uri.password ||
+        uri.search || uri.hash || !/^[a-f0-9]{64}$/i.test(String(expectedDigest)) ||
+        !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_OBJECT_BYTES) {
+      throw new Error("Artifact reference is outside the configured bucket or integrity policy.");
+    }
+    let key;
+    try { key = decodeURIComponent(uri.pathname.replace(/^\\//, "")); }
+    catch { throw new Error("Artifact object key encoding is invalid."); }
+    validateKey(key);
+    if (!key.startsWith("axiom/")) throw new Error("Artifact object key is outside the Axiom namespace.");
+    const headers = requestHeaders("GET", key, Buffer.alloc(0));
+    delete headers.host;
+    const response = await fetchImpl(new URL("/" + encodeURIComponent(bucket) + "/" + encodePath(key), endpoint), {
+      method: "GET", headers, signal: AbortSignal.timeout(30_000), redirect: "error",
+    });
+    if (!response.ok) throw new Error("Artifact download failed with storage status " + response.status + ".");
+    const contentLength = Number(response.headers.get("content-length"));
+    if (!Number.isSafeInteger(contentLength) || contentLength < 1 || contentLength > maxBytes) {
+      throw new Error("Artifact object size is missing or exceeds the download limit.");
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length !== contentLength || sha256(bytes) !== expectedDigest ||
+        response.headers.get("x-amz-meta-sha256") !== expectedDigest) {
+      throw new Error("Downloaded artifact failed its size or SHA-256 integrity check.");
+    }
+    return { bytes, digest: expectedDigest, sizeBytes: bytes.length,
+      contentType: response.headers.get("content-type") || "application/octet-stream" };
+  }
+
+  return { put, get };
 }
 
 module.exports = { createS3ArtifactStore, validateKey, sha256, MAX_OBJECT_BYTES };
