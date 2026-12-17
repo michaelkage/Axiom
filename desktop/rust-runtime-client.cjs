@@ -3,6 +3,7 @@
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
+const { StringDecoder } = require("node:string_decoder");
 const { randomUUID } = require("node:crypto");
 
 const MAX_FRAME_BYTES = 1024 * 1024;
@@ -19,6 +20,7 @@ function createRustRuntimeClient({
   if (!app || !secureStore) throw new TypeError("Electron app and secure credential storage are required.");
   let child = null;
   let stdoutBuffer = "";
+  let stdoutDecoder = new StringDecoder("utf8");
   let nextId = 0;
   let stopping = false;
   const pending = new Map();
@@ -74,7 +76,7 @@ function createRustRuntimeClient({
   }
 
   function consumeStdout(chunk) {
-    stdoutBuffer += chunk.toString("utf8");
+    stdoutBuffer += stdoutDecoder.write(chunk);
     if (Buffer.byteLength(stdoutBuffer, "utf8") > MAX_FRAME_BYTES && !stdoutBuffer.includes("\n")) {
       onDiagnostic("Rust runtime response exceeded the 1 MiB protocol frame limit.");
       failProcess(new Error("Rust runtime response exceeded the protocol frame limit."));
