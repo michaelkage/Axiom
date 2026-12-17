@@ -504,6 +504,7 @@ impl PostgresCoordinator {
         let mut expected_sequence = 1_i64;
         let mut previous: Option<String> = None;
         let mut page = Vec::with_capacity(limit);
+        let mut page_payload_bytes = 0usize;
         for row in rows {
             let event_id: Uuid = row.get(0);
             let sequence: i64 = row.get(1);
@@ -536,7 +537,12 @@ impl PostgresCoordinator {
                 signature,
             };
             verify_event(&self.signing_key,&event)?;
-            if sequence > after && page.len() < limit {
+            let event_payload_bytes = event.payload_hex.len() / 2;
+            if sequence > after
+                && page.len() < limit
+                && page_payload_bytes.saturating_add(event_payload_bytes) <= 256 * 1024
+            {
+                page_payload_bytes += event_payload_bytes;
                 page.push(event);
             }
             previous = Some(event_hash);
