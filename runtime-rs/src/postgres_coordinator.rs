@@ -279,6 +279,99 @@ impl PostgresCoordinator {
         Ok(Some(CloudClaim { job_id, attempt_id, attempt_number, contract, contract_hash: stored_hash, lease }))
     }
 
+    /// Appends a worker-originated lifecycle event while the database verifies
+    /// the exact lease and ledger predecessor. Workers cannot verify, approve,
+    /// commit, push, or deploy jobs through this capability.
+    pub fn append_worker_event(
+        &self,
+        lease: &Lease,
+        event_type: &str,
+        next_state: JobState,
+        payload: &Value,
+        occurred_at_ms: i64,
+    ) -> RuntimeResult<u64> {
+        validate_worker(&lease.worker_id)?;
+        if event_type.is_empty()
+            || event_type.len() > 128
+            || event_type.chars().any(char::is_control)
+            || !matches!(next_state, JobState::SandboxCreating | JobState::Executing | JobState::OutputSealed)
+        {
+            return Err(RuntimeError::InvalidContract("worker lifecycle event is not permitted".into()));
+        }
+        let payload_bytes = serde_json::to_vec(payload)?;
+        if payload_bytes.len() > 65_536 {
+            return Err(RuntimeError::InvalidContract("worker event payload exceeds 64 KiB".into()));
+        }
+
+        let mut client = self.client.lock()
+            .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
+        let context = client.query_one(
+            "SELECT contract_hash,sequence,previous_hash FROM axiom_worker_event_context($1,$2,$3,$4,$5)",
+            &[
+                &lease.job_id,
+                &lease.attempt_id,
+                &lease.lease_id,
+                &lease.worker_id,
+                &i64::try_from(lease.fencing_token)
+                    .map_err(|_| RuntimeError::Integrity("fencing token exceeds PostgreSQL BIGINT".into()))?,
+            ],
+        )?;
+        let contract_hash: String = context.get::<_,String>(0).trim().to_owned();
+        let sequence: i64 = context.get(1);
+        let next_sequence = sequence.checked_add(1)
+            .ok_or_else(|| RuntimeError::Integrity("job event sequence exhausted".into()))?;
+        let previous_hash: Option<String> = context.get::<_,Option<String>>(2)
+            .map(|value| value.trim().to_owned());
+
+        let event_id = Uuid::new_v4();
+        let event = sign_event(
+            &self.signing_key,
+            &event_id.to_string(),
+            &lease.job_id.to_string(),
+            u64::try_from(next_sequence)
+                .map_err(|_| RuntimeError::Integrity("invalid next event sequence".into()))?,
+            event_type,
+            occurred_at_ms,
+            &lease.worker_id,
+            &contract_hash,
+            previous_hash.clone(),
+            &payload_bytes,
+        )?;
+        let signature = hex::decode(&event.signature)
+            .map_err(|_| RuntimeError::Integrity("generated ledger signature is invalid".into()))?;
+        let payload_json = Json(payload.clone());
+        let occurred_at = system_time_from_millis(occurred_at_ms)?;
+        let fencing_token = i64::try_from(lease.fencing_token)
+            .map_err(|_| RuntimeError::Integrity("fencing token exceeds PostgreSQL BIGINT".into()))?;
+
+        let recorded_sequence: i64 = client.query_one(
+            "SELECT axiom_append_worker_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+            &[
+                &lease.job_id,
+                &lease.attempt_id,
+                &lease.lease_id,
+                &lease.worker_id,
+                &fencing_token,
+                &previous_hash,
+                &event_id,
+                &event_type,
+                &payload_json,
+                &payload_bytes,
+                &event.payload_digest,
+                &event.event_hash,
+                &signature,
+                &self.key_id,
+                &occurred_at,
+                &next_state.as_str(),
+            ],
+        )?.get(0);
+        if recorded_sequence != next_sequence {
+            return Err(RuntimeError::Integrity("database returned an unexpected ledger sequence".into()));
+        }
+        u64::try_from(recorded_sequence)
+            .map_err(|_| RuntimeError::Integrity("negative ledger sequence".into()))
+    }
+
     pub fn heartbeat(
         &self,
         lease: &Lease,
