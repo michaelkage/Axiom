@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: axiom-cloud-api
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: node /app/worker-host/cloud-api-entrypoint.cjs
+    healthCheckPath: /health
+    autoDeployTrigger: off
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AXIOM_CLOUD_MODE
+        value: api
+      - key: AXIOM_CLOUD_COORDINATOR_BIN
+        value: /usr/local/bin/axiom-cloud-coordinator
+      - key: AXIOM_CLOUD_TENANT_ID
+        value: axiom-primary
+      - key: AXIOM_RUNTIME_KEY_ID
+        value: axiom-runtime-v1
+      - key: OMNIROUTE_BASE_URL
+        value: https://omniroute-qfyj.onrender.com/v1
+      - key: AXIOM_CLOUD_DATABASE_URL
+        sync: false
+      - key: AXIOM_RUNTIME_SIGNING_KEY_BASE64
+        generateValue: true
+      - key: AXIOM_CLOUD_API_TOKEN
+        generateValue: true
