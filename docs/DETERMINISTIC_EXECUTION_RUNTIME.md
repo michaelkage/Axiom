@@ -14,7 +14,7 @@ The implementation lives in `runtime-rs/` and currently provides versioned job c
 
 The Rust package now includes an `axiom-runtime serve --stdio` executable exposing a bounded newline-delimited JSON-RPC 2.0 protocol. It currently supports health discovery, durable job submission and job snapshot lookup. The host supplies a private SQLite path and a signing key sourced from protected OS credential storage through environment variables. Request frames are capped at 1 MiB, protocol responses are isolated on stdout, and diagnostics are sent to stderr.
 
-This executable is a protocol boundary, not yet a completed Electron integration. The Electron sidecar supervisor, packaged native binaries, lifecycle/event streaming, scheduler orchestration, approval UI and privileged-operation wiring must be implemented before the desktop application relies on this service.
+The Electron main process now supervises the executable as a child process, sources the signing key from OS-backed credential storage, places its database in private application user data, and exposes health, durable submission and lookup through trusted preload IPC. Desktop packaging builds the native binary with Cargo and installs it outside ASAR. This is still not a complete execution engine: lifecycle/event streaming, scheduler orchestration, worker execution, approval UI and privileged-operation wiring remain outstanding.
 
 ## Authority and consistency
 
