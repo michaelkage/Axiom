@@ -152,8 +152,7 @@ impl PostgresCoordinator {
             .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
         let mut transaction = client.transaction()?;
         let row = transaction.query_opt(
-            "SELECT contract_json,contract_hash,state,sequence FROM axiom_jobs \
-             WHERE job_id=$1 AND tenant_id=$2 FOR UPDATE",
+            "SELECT contract_json,contract_hash,state,sequence FROM axiom_lock_job_for_update($1,$2)",
             &[&job_id,&tenant_id],
         )?.ok_or(RuntimeError::JobNotFound)?;
         let contract_json: Value = row.get(0);
@@ -277,8 +276,8 @@ impl PostgresCoordinator {
                 .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
             let mut transaction = client.transaction()?;
             let job = transaction.query_opt(
-                "SELECT contract_json,contract_hash,state,sequence,(expires_at IS NOT NULL AND expires_at<=clock_timestamp()),current_attempt_id \
-                 FROM axiom_jobs WHERE job_id=$1 AND tenant_id=$2 FOR UPDATE",
+                "SELECT contract_json,contract_hash,state,sequence,job_expired,current_attempt_id \
+                 FROM axiom_lock_job_for_update($1,$2)",
                 &[&job_id,&tenant_id],
             )?;
             let Some(job) = job else {
@@ -297,7 +296,7 @@ impl PostgresCoordinator {
             }
 
             let lease = transaction.query_opt(
-                "SELECT attempt_id,(expires_at>clock_timestamp()) FROM axiom_worker_leases WHERE job_id=$1 FOR UPDATE",
+                "SELECT attempt_id,lease_active FROM axiom_lock_recovery_lease($1)",
                 &[&job_id],
             )?;
             if let Some(ref lease_row) = lease {
@@ -313,8 +312,7 @@ impl PostgresCoordinator {
             }
 
             let attempt = transaction.query_opt(
-                "SELECT attempt_number,status,finished_at FROM axiom_job_attempts \
-                 WHERE job_id=$1 AND attempt_id=$2 FOR UPDATE",
+                "SELECT attempt_number,status,finished_at FROM axiom_lock_recovery_attempt($1,$2)",
                 &[&job_id,&attempt_id],
             )?.ok_or_else(|| RuntimeError::Integrity("current job attempt record is missing".into()))?;
             let attempt_number: i32 = attempt.get(0);
