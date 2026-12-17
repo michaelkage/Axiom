@@ -5,6 +5,8 @@ DECLARE
  v_job_a UUID:=gen_random_uuid(); v_job_b UUID:=gen_random_uuid(); v_job_c UUID:=gen_random_uuid();
  v_a RECORD; v_b RECORD; v_c1 RECORD; v_c2 RECORD; v_expiry TIMESTAMPTZ;
  v_lease_a UUID; v_lease_b UUID; v_prev_hash CHAR(64);
+ v_idem_first RECORD; v_idem_second RECORD;
+ v_idem_job UUID:=gen_random_uuid(); v_idem_retry UUID:=gen_random_uuid();
 BEGIN
  IF has_table_privilege('axiom_worker','axiom_jobs','SELECT') THEN
   RAISE EXCEPTION 'worker role must not read tenant job tables directly';
@@ -15,6 +17,26 @@ BEGIN
  IF has_function_privilege('axiom_worker','axiom_append_event','EXECUTE') THEN
   RAISE EXCEPTION 'worker role must not have unrestricted ledger append capability';
  END IF;
+ SELECT * INTO v_idem_first FROM axiom_submit_job(
+ v_idem_job,'cloud-dispatch-test','stable-idempotency',
+ jsonb_build_object('job_id',v_idem_job,'created_at_ms',1000,'expires_at_ms',4102444800000,'description','same task'),
+ repeat('a',64)::char(64),TIMESTAMPTZ '2099-01-01 00:00:00+00',
+ gen_random_uuid(),'{"event":"JOB_RECEIVED"}'::jsonb,convert_to('{"event":"JOB_RECEIVED"}','UTF8'),
+ repeat('b',64)::char(64),repeat('c',64)::char(64),decode('01','hex'),'test-key',clock_timestamp()
+ );
+ SELECT * INTO v_idem_second FROM axiom_submit_job(
+ v_idem_retry,'cloud-dispatch-test','stable-idempotency',
+ jsonb_build_object('job_id',v_idem_retry,'created_at_ms',2000,'expires_at_ms',4102444800001,'description','same task'),
+ repeat('d',64)::char(64),TIMESTAMPTZ '2100-01-01 00:00:00+00',
+ gen_random_uuid(),'{"event":"JOB_RECEIVED"}'::jsonb,convert_to('{"event":"JOB_RECEIVED"}','UTF8'),
+ repeat('e',64)::char(64),repeat('f',64)::char(64),decode('02','hex'),'test-key',clock_timestamp()
+ );
+ IF NOT v_idem_first.created OR v_idem_second.created
+ OR v_idem_first.job_id IS DISTINCT FROM v_idem_second.job_id
+ OR v_idem_first.sequence<>v_idem_second.sequence THEN
+  RAISE EXCEPTION 'idempotent retry with regenerated envelope metadata did not return the original job';
+ END IF;
+
  INSERT INTO axiom_jobs(job_id,tenant_id,idempotency_key,contract_json,contract_hash,state) VALUES
  (v_job_a,'cloud-dispatch-test','dispatch-a','{"description":"job a"}',repeat('a',64),'ADMITTED'),
  (v_job_b,'cloud-dispatch-test','dispatch-b','{"description":"job b"}',repeat('b',64),'ADMITTED'),
