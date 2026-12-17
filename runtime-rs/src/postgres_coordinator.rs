@@ -351,7 +351,7 @@ impl PostgresCoordinator {
             } else if retry_exhausted {
                 ("JOB_RETRY_EXHAUSTED",JobState::Quarantined,json!({"attempt_number":attempt_number,"max_attempts":max_attempts}))
             } else {
-                ("JOB_REQUEUED",JobState::Admitted,json!({"next_attempt":attempt_number+1}))
+                ("JOB_REQUEUED",JobState::Admitted,json!({"next_attempt":i64::from(attempt_number)+1}))
             };
             append_trusted_event(
                 &mut transaction,&self.signing_key,&self.key_id,job_id,Some(attempt_id),
@@ -770,6 +770,7 @@ fn append_trusted_event(
     occurred_at_ms: i64,
 ) -> RuntimeResult<()> {
     let payload_bytes = serde_json::to_vec(&payload)?;
+    let predecessor = (*previous_hash).clone();
     let next_sequence = sequence.checked_add(1)
         .ok_or_else(|| RuntimeError::Integrity("job event sequence exhausted".into()))?;
     let event_id = Uuid::new_v4();
@@ -783,7 +784,7 @@ fn append_trusted_event(
         occurred_at_ms,
         actor,
         contract_hash,
-        previous_hash.clone(),
+        predecessor.clone(),
         &payload_bytes,
     )?;
     let signature = hex::decode(&event.signature)
@@ -794,7 +795,7 @@ fn append_trusted_event(
         "SELECT axiom_append_event($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
         &[
             &job_id,&event_id,&event_type,&actor,&attempt_id,&contract_hash,
-            &previous_hash,&payload_json,&payload_bytes,&event.payload_digest,
+            &predecessor,&payload_json,&payload_bytes,&event.payload_digest,
             &event.event_hash,&signature,&key_id,&occurred_at,&next_state.as_str(),
         ],
     )?;
