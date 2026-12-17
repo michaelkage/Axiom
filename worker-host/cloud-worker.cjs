@@ -383,7 +383,19 @@ function createCloudWorker(options = {}) {
       });
       await networkProxy.stop();
       networkProxy = null;
-      modelProxy = createOmniRouteModelProxy({ baseUrl: omniRouteBase, apiKey: omniRouteKey, model, tokenBudget: claim.contract.budget.max_tokens });
+      modelProxy = createOmniRouteModelProxy({
+        baseUrl: omniRouteBase,
+        apiKey: omniRouteKey,
+        model,
+        tokenBudget: claim.contract.budget.max_tokens,
+        reserveTokens: async requestedTokens => {
+          const reservation = await coordinator.call("worker.reserve_tokens", {
+            lease: leaseRef.value,
+            requested_tokens: requestedTokens,
+          });
+          return reservation.allowed_tokens;
+        },
+      });
       const modelEnvironment = await modelProxy.start();
       const runner = runWorker || createOpenCodeRunner({
         executable: sandboxExecutable,
