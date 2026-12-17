@@ -621,7 +621,7 @@ fn validate_ttl(ttl_ms: u64) -> RuntimeResult<()> {
 
 fn validate_object_uri(uri: Option<&str>) -> RuntimeResult<()> {
     let Some(uri) = uri else { return Ok(()); };
-    let allowed_scheme = ["s3://", "gs://", "az://", "r2://"]
+    let allowed_scheme = ["s3://", "gs://", "az://", "r2://", "renderdisk://"]
         .iter().any(|scheme| uri.starts_with(scheme));
     if !allowed_scheme
         || uri.len() > MAX_OBJECT_URI_BYTES
