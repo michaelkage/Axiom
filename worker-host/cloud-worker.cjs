@@ -290,8 +290,7 @@ function createCloudWorker(options = {}) {
       });
       const allowedHosts = new Set(claim.contract.isolation.network.allowlist.map(host => String(host).toLowerCase()));
       networkProxy = createNetworkPolicyProxy({
-        authorize: request => allowedHosts.has(request.hostname) &&
-          ((request.protocol === "https:" && request.port === 443) || (request.protocol === "http:" && request.port === 80)),
+        authorize: request => allowedHosts.has(request.hostname) && request.protocol === "https:" && request.port === 443,
         onBlocked: event => {
           let destination = "unknown";
           try { const url = new URL(event.url); destination = url.hostname + url.pathname.slice(0, 120); } catch {}
