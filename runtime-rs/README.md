@@ -35,7 +35,7 @@ Supported methods:
 
 Frames are limited to 1 MiB. The service emits protocol responses only on stdout and diagnostics only on stderr. Unknown methods, malformed requests, invalid parameters and oversized frames return JSON-RPC errors. The service intentionally does not execute commands or grant capabilities; those operations require the separately implemented sandbox and policy adapters.
 
-This is the first host-facing protocol boundary. The Electron sidecar supervisor, packaged per-platform binaries, lifecycle/event streaming, scheduler admission and privileged-operation integration remain follow-on integration work; do not treat the protocol executable alone as complete desktop integration.
+The Electron main process now supervises this executable as a separate child process, sources its HMAC key from the OS-backed credential vault, stores its SQLite database under the application's private user-data directory, and exposes only health, submit and lookup operations through trusted preload IPC. Desktop packaging builds the native executable with Cargo and places it outside the ASAR archive. Lifecycle/event streaming, scheduler admission, worker execution, privileged-operation integration and OS sandbox adapters remain follow-on work; do not treat the host protocol alone as a complete execution engine.
 
 ## Build and test
 
