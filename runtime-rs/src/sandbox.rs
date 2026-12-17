@@ -1,0 +1,29 @@
+use std::path::PathBuf;
+
+use crate::{contract::IsolationPolicy, RuntimeResult};
+
+#[derive(Clone, Debug)]
+pub struct SandboxRequest {
+    pub job_id: String,
+    pub attempt_id: String,
+    pub immutable_input: PathBuf,
+    pub writable_overlay: PathBuf,
+    pub isolation: IsolationPolicy,
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxHandle {
+    pub id: String,
+    pub workspace: PathBuf,
+    pub platform_profile: String,
+    pub enforced_controls: Vec<String>,
+}
+
+/// Implementations must report actual controls. A platform adapter must fail
+/// closed when a requested isolation guarantee is unavailable.
+pub trait SandboxAdapter: Send + Sync {
+    fn create(&self, request: &SandboxRequest) -> RuntimeResult<SandboxHandle>;
+    fn enforce_limits(&self, handle: &SandboxHandle, limits: &crate::contract::ResourceBudget) -> RuntimeResult<()>;
+    fn terminate(&self, handle: &SandboxHandle) -> RuntimeResult<()>;
+    fn destroy(&self, handle: &SandboxHandle) -> RuntimeResult<()>;
+}
