@@ -129,6 +129,7 @@ jobs:
           $runtimeReady = $false
           $rendererReady = $false
           $uiMounted = $false
+          $rustRuntimeReady = $false
           do {
             $app.Refresh()
             if ($app.HasExited) {
@@ -149,7 +150,7 @@ jobs:
           } while ((Get-Date) -lt $deadline)
           if (-not $runtimeReady) { throw "Installed Axiom did not confirm the local runtime became ready within 60 seconds. $log" }
           if (-not $rendererReady) { throw "Installed Axiom did not confirm that the standalone UI loaded within 60 seconds. $log" }
-          if (-not $uiMounted) { throw "Installed Axiom renderer loaded, but the Axiom UI did not mount within 60 seconds. $log" }
+          if (-not $uiMounted) { throw "Installed Axiom renderer loaded, but the Axiom UI did not mount within 60 seconds. $log" }\n          if (-not $rustRuntimeReady) { throw "Installed Axiom did not confirm the Rust execution sidecar became ready within 60 seconds. $log" }
           try { & taskkill.exe /pid $app.Id /t /f | Out-Null } catch {}
           $app.WaitForExit(10000) | Out-Null
 
