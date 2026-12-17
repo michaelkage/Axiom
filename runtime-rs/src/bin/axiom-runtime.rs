@@ -149,7 +149,7 @@ fn run_stdio(store: &JobStore) -> io::Result<()> {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.as_slice() != ["serve", "--stdio"] {
+    if args.len() != 2 || args[0] != "serve" || args[1] != "--stdio" {
         eprintln!("usage: axiom-runtime serve --stdio");
         std::process::exit(2);
     }
