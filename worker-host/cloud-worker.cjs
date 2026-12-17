@@ -208,7 +208,7 @@ function createCloudWorker(options = {}) {
     throw new Error("Cloud execution is disabled until a verified Linux sandbox executor and egress-restricted profile are configured.");
   }
   const model = env.AXIOM_CLOUD_OMNIROUTE_MODEL;
-  if (typeof model !== "string" || !/^[A-Za-z0-9._/-]{1,160}$/.test(model)) {
+  if (typeof model !== "string" || !/^[A-Za-z0-9._:/-]{1,160}$/.test(model)) {
     throw new Error("AXIOM_CLOUD_OMNIROUTE_MODEL must name an allowed OmniRoute model.");
   }
 
