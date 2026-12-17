@@ -382,7 +382,7 @@ GRANT EXECUTE ON FUNCTION axiom_mark_expired_attempt_interrupted(UUID,UUID) TO a
 GRANT EXECUTE ON FUNCTION axiom_lock_job_for_update(UUID,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_lock_recovery_lease(UUID) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_lock_recovery_attempt(UUID,UUID) TO axiom_runtime;
-GRANT EXECUTE ON FUNCTION axiom_reserve_model_tokens(UUID,UUID,UUID,TEXT,BIGINT,BIGINT) TO axiom_runtime,axiom_worker;
+GRANT EXECUTE ON FUNCTION axiom_reserve_model_tokens(UUID,UUID,UUID,TEXT,BIGINT,BIGINT) TO axiom_runtime;
 
 DO $worker_role$ BEGIN
  CREATE ROLE axiom_worker NOLOGIN;
@@ -403,6 +403,7 @@ GRANT EXECUTE ON FUNCTION axiom_worker_event_context(UUID,UUID,UUID,TEXT,BIGINT)
 GRANT EXECUTE ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,CHAR,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) TO axiom_worker;
 GRANT EXECUTE ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) TO axiom_worker;
 GRANT EXECUTE ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) TO axiom_worker;
+GRANT EXECUTE ON FUNCTION axiom_reserve_model_tokens(UUID,UUID,UUID,TEXT,BIGINT,BIGINT) TO axiom_worker;
 COMMIT;
 
  OR (p_expires_at IS NOT NULL AND p_expires_at<=clock_timestamp()) THEN
