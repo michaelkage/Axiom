@@ -13,6 +13,12 @@ BEGIN
  SELECT * INTO v_b FROM axiom_claim_next_job('worker-test-b',30000);
  IF v_b.claimed_job_id IS NULL OR v_b.claimed_job_id=v_a.claimed_job_id THEN RAISE EXCEPTION 'SKIP LOCKED dispatch did not return a distinct job'; END IF;
  IF v_a.attempt_number<>1 OR v_b.attempt_number<>1 THEN RAISE EXCEPTION 'first attempt number must be one'; END IF;
+ BEGIN
+  PERFORM * FROM axiom_claim_next_job('worker-test-a',30000);
+  RAISE EXCEPTION 'worker unexpectedly claimed a second concurrent attempt';
+ EXCEPTION WHEN OTHERS THEN
+  IF SQLERRM='worker unexpectedly claimed a second concurrent attempt' THEN RAISE; END IF;
+ END;
  SELECT lease_id INTO v_lease_a FROM axiom_worker_leases WHERE job_id=v_a.claimed_job_id;
  SELECT lease_id INTO v_lease_b FROM axiom_worker_leases WHERE job_id=v_b.claimed_job_id;
  SELECT axiom_heartbeat_attempt(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,30000,'RUNNING',
