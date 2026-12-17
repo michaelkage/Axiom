@@ -82,3 +82,58 @@ test("validates bounded run inputs before issuing SQL", async () => {
   }), /maxIterations/);
   assert.equal(pool.calls.length, 0);
 });
+
+test("pause and resume are owner-scoped transactions with durable events", async () => {
+  const pool = fakePool([
+    { rows: [{ id: "run-1" }], rowCount: 1 }, { rows: [], rowCount: 1 },
+    { rows: [{ id: "run-1" }], rowCount: 1 }, { rows: [], rowCount: 1 }
+  ]);
+  const store = createNeonExecutionStore({ pool });
+  assert.equal(await store.pauseRun("run-1", "owner"), true);
+  assert.equal(await store.resumeRun("run-1", "owner"), true);
+  const sql = pool.calls.filter(call => call.sql).map(call => call.sql);
+  assert.equal(sql.filter(statement => statement === "BEGIN").length, 2);
+  assert.equal(sql.filter(statement => statement === "COMMIT").length, 2);
+  assert.match(sql[1], /status='paused'/);
+  assert.match(sql[2], /run\.paused/);
+  assert.match(sql[4], /status='active'/);
+  assert.match(sql[5], /run\.resumed/);
+});
+
+test("pause and resume reject wrong owners and terminal or stopped runs", async () => {
+  const pool = fakePool([
+    { rows: [], rowCount: 0 },
+    { rows: [], rowCount: 0 }
+  ]);
+  const store = createNeonExecutionStore({ pool });
+  assert.equal(await store.pauseRun("run-1", "intruder"), false);
+  assert.equal(await store.resumeRun("run-1", "intruder"), false);
+  assert.equal(pool.calls.filter(call => call.sql === "COMMIT").length, 2);
+  assert.equal(pool.calls.filter(call => /INSERT INTO axiom_cloud\.run_events/.test(call.sql || "")).length, 0);
+});
+
+test("stop atomically cancels queued and leased work, fences leases and records event", async () => {
+  const pool = fakePool([
+    { rows: [{ id: "run-1" }], rowCount: 1 },
+    { rows: [], rowCount: 2 },
+    { rows: [], rowCount: 3 },
+    { rows: [], rowCount: 1 }
+  ]);
+  const store = createNeonExecutionStore({ pool });
+  assert.equal(await store.requestStop("run-1", "owner"), true);
+  const sql = pool.calls.filter(call => call.sql).map(call => call.sql);
+  assert.equal(sql[0], "BEGIN");
+  assert.match(sql[1], /stop_requested=true,status='cancelled'/);
+  assert.match(sql[2], /job_attempts a SET status='cancelled'/);
+  assert.match(sql[3], /jobs SET status='cancelled'/);
+  assert.match(sql[4], /run\.stop_requested/);
+  assert.equal(sql[5], "COMMIT");
+});
+
+test("stop is owner-scoped and does not emit an event when ownership check fails", async () => {
+  const pool = fakePool([{ rows: [], rowCount: 0 }]);
+  const store = createNeonExecutionStore({ pool });
+  assert.equal(await store.requestStop("run-1", "intruder"), false);
+  assert.equal(pool.calls.filter(call => /INSERT INTO axiom_cloud\.run_events/.test(call.sql || "")).length, 0);
+  assert.ok(pool.calls.some(call => call.sql === "COMMIT"));
+});
