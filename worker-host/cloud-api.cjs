@@ -168,13 +168,7 @@ function createCloudApi(options = {}) {
   const allowedHosts = parseAllowedHosts(env);
   const origins = new Set(String(env.AXIOM_CLOUD_ALLOWED_ORIGINS || "").split(",").map(value => value.trim()).filter(Boolean));
   const coordinator = options.coordinator || createCloudCoordinatorClient({ mode: "api", ...(options.coordinatorOptions || {}) });
-  const artifactStore = options.artifactStore || createS3ArtifactStore({
-    endpoint: env.AXIOM_ARTIFACT_S3_ENDPOINT,
-    bucket: env.AXIOM_ARTIFACT_S3_BUCKET,
-    region: env.AXIOM_ARTIFACT_S3_REGION,
-    accessKeyId: env.AXIOM_ARTIFACT_S3_READ_ACCESS_KEY_ID,
-    secretAccessKey: env.AXIOM_ARTIFACT_S3_READ_SECRET_ACCESS_KEY,
-  });
+  const configuredArtifactStore = options.artifactStore || null;
   const rate = new Map();
   let server = null;
   let reconcileTimer = null;
@@ -293,6 +287,7 @@ function createCloudApi(options = {}) {
         const manifestUri = prefix + "manifest.json";
         const patchUri = prefix + "changes.patch";
         if (sealedEvent.artifact_uri !== manifestUri || !/^[a-f0-9]{64}$/i.test(String(sealedEvent.artifact_digest))) throw new Error("Manifest reference failed job/attempt binding.");
+        const artifactStore = configuredArtifactStore || createS3ArtifactStore({ endpoint: env.AXIOM_ARTIFACT_S3_ENDPOINT, bucket: env.AXIOM_ARTIFACT_S3_BUCKET, region: env.AXIOM_ARTIFACT_S3_REGION, accessKeyId: env.AXIOM_ARTIFACT_S3_READ_ACCESS_KEY_ID, secretAccessKey: env.AXIOM_ARTIFACT_S3_READ_SECRET_ACCESS_KEY });
         const manifestResult = await artifactStore.get(manifestUri, sealedEvent.artifact_digest, 512 * 1024);
         let manifest;
         try { manifest = JSON.parse(manifestResult.bytes.toString("utf8")); }
