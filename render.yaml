@@ -24,7 +24,7 @@ services:
         value: https://omniroute-qfyj.onrender.com/v1
       - key: AXIOM_CLOUD_DATABASE_URL
         sync: false
-      - key: AXIOM_RUNTIME_SIGNING_KEY_HEX
-        sync: false
+      - key: AXIOM_RUNTIME_SIGNING_KEY_BASE64
+        generateValue: true
       - key: AXIOM_CLOUD_API_TOKEN
         generateValue: true
