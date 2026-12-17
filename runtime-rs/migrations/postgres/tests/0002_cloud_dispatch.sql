@@ -4,8 +4,17 @@ DO $$
 DECLARE
  v_job_a UUID:=gen_random_uuid(); v_job_b UUID:=gen_random_uuid(); v_job_c UUID:=gen_random_uuid();
  v_a RECORD; v_b RECORD; v_c1 RECORD; v_c2 RECORD; v_expiry TIMESTAMPTZ;
- v_lease_a UUID; v_lease_b UUID; v_lease_c UUID; v_prev_hash CHAR(64);
+ v_lease_a UUID; v_lease_b UUID; v_prev_hash CHAR(64);
 BEGIN
+ IF has_table_privilege('axiom_worker','axiom_jobs','SELECT') THEN
+  RAISE EXCEPTION 'worker role must not read tenant job tables directly';
+ END IF;
+ IF NOT has_function_privilege('axiom_worker','axiom_claim_next_job(text,bigint)','EXECUTE') THEN
+  RAISE EXCEPTION 'worker role is missing its bounded claim capability';
+ END IF;
+ IF has_function_privilege('axiom_worker','axiom_append_event','EXECUTE') THEN
+  RAISE EXCEPTION 'worker role must not have unrestricted ledger append capability';
+ END IF;
  INSERT INTO axiom_jobs(job_id,tenant_id,idempotency_key,contract_json,contract_hash,state) VALUES
  (v_job_a,'cloud-dispatch-test','dispatch-a','{"description":"job a"}',repeat('a',64),'ADMITTED'),
  (v_job_b,'cloud-dispatch-test','dispatch-b','{"description":"job b"}',repeat('b',64),'ADMITTED'),
@@ -27,7 +36,7 @@ BEGIN
  convert_to('{"phase":"sandbox"}','UTF8'),repeat('c',64),repeat('d',64),decode('01','hex'),
  'test-key',clock_timestamp(),'SANDBOX_CREATING');
  IF NOT EXISTS(SELECT 1 FROM axiom_jobs WHERE job_id=v_a.claimed_job_id AND state='SANDBOX_CREATING') THEN
-  RAISE EXCEPTION 'signed worker event did not advance the job lifecycle';
+  RAISE EXCEPTION 'lease-bound worker event did not advance the job lifecycle';
  END IF;
  SELECT event_hash INTO v_prev_hash FROM axiom_job_events WHERE job_id=v_a.claimed_job_id AND sequence=1;
  PERFORM axiom_append_worker_event(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
