@@ -1,7 +1,6 @@
 use native_tls::TlsConnector;
 use postgres::{types::Json, Client, Config, SslMode};
 use postgres_native_tls::MakeTlsConnector;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     str::FromStr,
