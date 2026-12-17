@@ -52,6 +52,19 @@ struct VerifyParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct EventsParams {
+    tenant_id: String,
+    job_id: Uuid,
+    #[serde(default)]
+    after_sequence: u64,
+    #[serde(default = "default_event_limit")]
+    limit: usize,
+}
+
+fn default_event_limit() -> usize { 100 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReconcileParams {
     limit: usize,
 }
@@ -177,6 +190,13 @@ fn dispatch(
             coordinator.verify_ledger(&request.tenant_id, request.job_id).map_err(map_error)?;
             Ok(json!({ "valid": true }))
         }
+        "job.events" if mode == Mode::Api => {
+            let request: EventsParams = decode(params)?;
+            let events = coordinator.list_events(
+                &request.tenant_id,request.job_id,request.after_sequence,request.limit,
+            ).map_err(map_error)?;
+            serde_json::to_value(events).map_err(|_| (-32000, "could not encode verified job events"))
+        }
         "worker.claim" if mode == Mode::Worker => {
             let request: ClaimParams = decode(params)?;
             let worker = worker_id.ok_or((-32000, "worker identity is not configured"))?;
@@ -224,7 +244,7 @@ fn dispatch(
             ).map_err(map_error)?;
             Ok(json!({ "recorded": true }))
         }
-        "job.submit" | "job.get" | "job.admit" | "job.reconcile" | "job.verify_ledger" if mode == Mode::Worker => {
+        "job.submit" | "job.get" | "job.admit" | "job.reconcile" | "job.verify_ledger" | "job.events" if mode == Mode::Worker => {
             Err((-32601, "method is unavailable to worker database identities"))
         }
         "worker.claim" | "worker.heartbeat" | "worker.event" | "worker.result" | "worker.reserve_tokens" if mode == Mode::Api => {
