@@ -95,6 +95,7 @@ function createS3ArtifactStore(options = {}) {
   async function head(key, expectedDigest, expectedSize) {
     const empty = Buffer.alloc(0);
     const headers = requestHeaders("HEAD", key, empty);
+    delete headers.host;
     const response = await fetchImpl(new URL("/" + encodeURIComponent(bucket) + "/" + encodePath(key), endpoint), {
       method: "HEAD", headers, signal: AbortSignal.timeout(15_000), redirect: "error",
     });
@@ -116,9 +117,11 @@ function createS3ArtifactStore(options = {}) {
     }
     const digest = sha256(bytes);
     const url = new URL("/" + encodeURIComponent(bucket) + "/" + encodePath(key), endpoint);
+    const headers = requestHeaders("PUT", key, bytes, mediaType);
+    delete headers.host;
     const response = await fetchImpl(url, {
       method: "PUT",
-      headers: requestHeaders("PUT", key, bytes, mediaType),
+      headers,
       body: bytes,
       signal: AbortSignal.timeout(30_000),
       redirect: "error",
