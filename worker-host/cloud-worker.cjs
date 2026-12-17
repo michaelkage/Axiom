@@ -186,8 +186,8 @@ function createCloudWorker(options = {}) {
   const runWorker = options.runWorker || null;
   const onLog = options.onLog || (message => {
     const line = String(message || "");
-    if (/^\\[(?:stdout|stderr)\\]/.test(line)) return;
-    process.stderr.write(redact(line) + "\\n");
+    if (/^\[(?:stdout|stderr)\]/.test(line)) return;
+    process.stderr.write(redact(line) + "\n");
   });
   const pollMs = Math.max(1_000, Math.min(Number(options.pollMs || env.AXIOM_CLOUD_POLL_MS || 3_000), 30_000));
   let stopping = false;
