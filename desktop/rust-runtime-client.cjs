@@ -7,6 +7,7 @@ const { StringDecoder } = require("node:string_decoder");
 const { randomUUID } = require("node:crypto");
 
 const MAX_FRAME_BYTES = 1024 * 1024;
+const MAX_PENDING_REQUESTS = 64;
 const DEFAULT_TIMEOUT_MS = 10_000;
 
 function createRustRuntimeClient({
@@ -161,6 +162,7 @@ function createRustRuntimeClient({
     if (typeof method !== "string" || !/^(runtime\.health|job\.submit|job\.get)$/.test(method)) {
       return Promise.reject(new Error("Unsupported Rust runtime method."));
     }
+    if (pending.size >= MAX_PENDING_REQUESTS) return Promise.reject(new Error("Rust runtime request queue is full."));
     const id = String(++nextId);
     const frame = JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} }) + "\n";
     if (Buffer.byteLength(frame, "utf8") > MAX_FRAME_BYTES) return Promise.reject(new Error("Rust runtime request exceeds the protocol frame limit."));
@@ -211,4 +213,4 @@ function createRustRuntimeClient({
   });
 }
 
-module.exports = { createRustRuntimeClient, MAX_FRAME_BYTES };
+module.exports = { createRustRuntimeClient, MAX_FRAME_BYTES, MAX_PENDING_REQUESTS };
