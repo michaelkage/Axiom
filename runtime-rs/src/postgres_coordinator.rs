@@ -640,6 +640,29 @@ impl PostgresCoordinator {
         Ok(Lease { expires_at_ms: millis_from_system_time(expires_at)?, ..lease.clone() })
     }
 
+    /// Atomically reserves output tokens against the job-wide budget. Reservations
+    /// survive worker crashes and retries because they are summed across attempts.
+    pub fn reserve_model_tokens(&self, lease: &Lease, requested_tokens: u32) -> RuntimeResult<u32> {
+        validate_worker(&lease.worker_id)?;
+        if !(1..=8192).contains(&requested_tokens) {
+            return Err(RuntimeError::InvalidContract("model token reservation must be 1..=8192".into()));
+        }
+        let fencing_token = i64::try_from(lease.fencing_token)
+            .map_err(|_| RuntimeError::Integrity("fencing token exceeds PostgreSQL BIGINT".into()))?;
+        let requested = i64::from(requested_tokens);
+        let mut client = self.client.lock()
+            .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
+        let allowed: i64 = client.query_one(
+            "SELECT axiom_reserve_model_tokens($1,$2,$3,$4,$5,$6)",
+            &[
+                &lease.job_id,&lease.attempt_id,&lease.lease_id,&lease.worker_id,
+                &fencing_token,&requested,
+            ],
+        )?.get(0);
+        u32::try_from(allowed)
+            .map_err(|_| RuntimeError::Integrity("database returned an invalid model token reservation".into()))
+    }
+
     /// Records the executor's result only. This does not verify output, advance
     /// the job to VERIFYING, approve changes, commit, push, or deploy.
     pub fn record_result(
