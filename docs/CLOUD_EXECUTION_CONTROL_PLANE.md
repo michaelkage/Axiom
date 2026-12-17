@@ -22,7 +22,7 @@ The Rust PostgresCoordinator adapter provides:
 
 - TLS-required PostgreSQL connections with bounded connect, statement and lock timeouts.
 - Signed job submission and normalized idempotency semantics (generated job IDs and timestamps may change on a retry, while the stable task intent must match).
-- Tenant-scoped lookup and cryptographic event-chain verification.
+- Tenant-scoped lookup, cryptographic event-chain verification and bounded cursor-based event replay. `GET /v1/jobs/:id/events?after=:sequence&limit=:n` verifies the complete signed ledger in a repeatable-read database snapshot before returning a page; event payload bytes are capped at 256 KiB per response and page size at 100.
 - Atomic claim, lease heartbeat, signed worker lifecycle events and fenced result recording.
 - A trusted admission transition from RECEIVED through VALIDATING and QUEUED to ADMITTED. The API must perform tenant, repository, network and resource checks before invoking it.
 - A separate non-login axiom_worker capability role. Worker sessions have function-only access, no direct tenant-table reads and no unrestricted ledger append. A worker login must be a member of axiom_worker, and its worker_id is bound to PostgreSQL session_user. The trusted API login uses axiom_runtime and must never be shared with workers.
