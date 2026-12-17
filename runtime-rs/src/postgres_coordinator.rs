@@ -321,11 +321,13 @@ impl PostgresCoordinator {
             let attempt_status: String = attempt.get(1);
             let finished_at: Option<SystemTime> = attempt.get(2);
             if finished_at.is_none() {
-                transaction.execute(
-                    "UPDATE axiom_job_attempts SET status='INTERRUPTED',finished_at=clock_timestamp(),heartbeat_at=clock_timestamp() \
-                     WHERE job_id=$1 AND attempt_id=$2 AND finished_at IS NULL",
+                let interrupted: bool = transaction.query_one(
+                    "SELECT axiom_mark_expired_attempt_interrupted($1,$2)",
                     &[&job_id,&attempt_id],
-                )?;
+                )?.get(0);
+                if !interrupted {
+                    return Err(RuntimeError::Integrity("expired attempt was not marked interrupted".into()));
+                }
             } else if attempt_status != "EXECUTION_FAILED" && attempt_status != "INTERRUPTED" {
                 return Err(RuntimeError::Integrity("unexpected terminal attempt state during recovery".into()));
             }
