@@ -10,6 +10,7 @@ const { createCloudCoordinatorClient } = require("./cloud-coordinator-client.cjs
 const { createOpenCodeRunner } = require("./host.cjs");
 const { createRemoteWorkspace } = require("../desktop/remote-workspace-runner.cjs");
 const { createNetworkPolicyProxy } = require("../desktop/network-policy-proxy.cjs");
+const { createOmniRouteModelProxy } = require("./cloud-model-proxy.cjs");
 
 const execFileAsync = promisify(execFile);
 const LEASE_TTL_MS = 30_000;
@@ -218,7 +219,7 @@ function createCloudWorker(options = {}) {
   const sandboxProfile = env.AXIOM_CLOUD_SANDBOX_PROFILE;
   const sandboxDigest = env.AXIOM_CLOUD_SANDBOX_EXECUTOR_SHA256;
   if (process.platform !== "linux" || typeof sandboxExecutable !== "string" || !path.isAbsolute(sandboxExecutable) ||
-      sandboxProfile !== "linux-bwrap-egress-proxy-v1" || env.AXIOM_CLOUD_DIRECT_EGRESS_GUARD !== "verified" ||
+      sandboxProfile !== "linux-bwrap-loopback-model-proxy-v1" || env.AXIOM_CLOUD_DIRECT_EGRESS_GUARD !== "verified" ||
       typeof sandboxDigest !== "string" || !/^[a-f0-9]{64}$/i.test(sandboxDigest)) {
     throw new Error("Cloud execution is disabled until a verified Linux sandbox executor and egress-restricted profile are configured.");
   }
@@ -282,6 +283,7 @@ function createCloudWorker(options = {}) {
     let workspacePath = null;
     let stopHeartbeat = () => {};
     let networkProxy = null;
+    let modelProxy = null;
     const heartbeatDeadline = setTimeout(() => controller.abort(), task.wallTimeMs);
     heartbeatDeadline.unref?.();
 
@@ -351,6 +353,10 @@ function createCloudWorker(options = {}) {
         provisioning: false,
         workspace_uri: workspaceUri,
       });
+      await networkProxy.stop();
+      networkProxy = null;
+      modelProxy = createOmniRouteModelProxy({ baseUrl: omniRouteBase, apiKey: omniRouteKey });
+      const modelEnvironment = await modelProxy.start();
       const runner = runWorker || createOpenCodeRunner({
         executable: sandboxExecutable,
         model: "omniroute/" + model,
@@ -363,18 +369,18 @@ function createCloudWorker(options = {}) {
           TMPDIR: sandboxTemp,
           TEMP: sandboxTemp,
           TMP: sandboxTemp,
+          AXIOM_CLOUD_MODEL_PROXY_PORT: String(modelEnvironment.port),
           OPENCODE_CONFIG_CONTENT: JSON.stringify({
             provider: {
               omniroute: {
                 npm: "@ai-sdk/openai-compatible",
                 name: "OmniRoute",
-                options: { baseURL: omniRouteBase.replace(/\/$/, ""), apiKey: omniRouteKey },
+                options: { baseURL: modelEnvironment.baseUrl, apiKey: modelEnvironment.apiKey },
                 models: { [model]: { name: model } },
               },
             },
             model: "omniroute/" + model,
           }),
-          ...proxyEnvironment,
         },
       });
       await appendEvent("WORKER_EXECUTION_STARTED", "EXECUTING", {
@@ -455,6 +461,7 @@ function createCloudWorker(options = {}) {
       clearTimeout(heartbeatDeadline);
       stopHeartbeat();
       if (networkProxy) await networkProxy.stop().catch(() => undefined);
+      if (modelProxy) await modelProxy.stop().catch(() => undefined);
       if (activeController === controller) activeController = null;
       if (workspacePath) onLog("Retained workspace on durable worker disk: " + workspaceUri);
     }
