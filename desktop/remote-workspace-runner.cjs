@@ -33,13 +33,20 @@ function safeRemoteUrl(value) {
   }
   return value;
 }
+function gitEnvironment(options = {}) {
+  const allowed = options.environmentAllowlist;
+  const environment = Array.isArray(allowed)
+    ? Object.fromEntries(allowed.filter(key => typeof key === "string" && Object.prototype.hasOwnProperty.call(process.env, key)).map(key => [key, process.env[key]]))
+    : { ...process.env };
+  return { ...environment, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never", ...(options.env || {}) };
+}
 async function git(directory, args, options = {}) {
   const result = await execFileAsync("git", ["-C", directory, ...args], {
     timeout: options.timeout ?? 120000,
     signal: options.signal,
     maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never", ...(options.env || {}) }
+    env: gitEnvironment(options)
   });
   return { stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 }
@@ -89,7 +96,7 @@ async function createRemoteWorkspace(input, options = {}) {
     const args = ["clone", "--no-tags", "--branch", request.branch];
     if (request.mode === "temporary-selective") args.push("--filter=blob:none", "--sparse");
     args.push("--", request.repositoryUrl, workspacePath);
-    await execFileAsync("git", args, { timeout: options.cloneTimeout ?? 300000, signal: options.signal, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never", ...(options.env || {}) } });
+    await execFileAsync("git", args, { timeout: options.cloneTimeout ?? 300000, signal: options.signal, maxBuffer: 4 * 1024 * 1024, windowsHide: true, env: gitEnvironment(options) });
     if (request.mode === "temporary-selective") {
       await git(workspacePath, ["sparse-checkout", "set", "--", ...request.paths]);
     }
