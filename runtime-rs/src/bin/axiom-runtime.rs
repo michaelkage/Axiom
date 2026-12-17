@@ -161,8 +161,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if Path::new(&database_path).file_name().is_none() {
-        eprintln!("AXIOM_RUNTIME_DB_PATH must identify a database file.");
+    if !Path::new(&database_path).is_absolute() || Path::new(&database_path).file_name().is_none() {
+        eprintln!("AXIOM_RUNTIME_DB_PATH must be an absolute path identifying a database file.");
         std::process::exit(2);
     }
 
