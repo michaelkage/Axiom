@@ -39,12 +39,24 @@ test("Neon ledger migration and execution lifecycle work on real PostgreSQL", {
     assert.equal(duplicate.id, run.id);
     assert.equal(duplicate.duplicate, true);
 
+    // Ownership checks are exercised against PostgreSQL, not only mocked SQL.
+    assert.equal(await store.pauseRun(run.id, "wrong-owner"), false);
+    assert.equal(await store.resumeRun(run.id, "wrong-owner"), false);
+    assert.equal(await store.requestStop(run.id, "wrong-owner"), false);
+    const unauthorizedEvents = await pool.query(
+      "SELECT count(*)::int AS count FROM axiom_cloud.run_events WHERE run_id=$1 AND event_type IN ('run.paused','run.resumed','run.stop_requested')",
+      [run.id]
+    );
+    assert.equal(unauthorizedEvents.rows[0].count, 0);
+
     const first = await store.claimNextJob("integration-worker-a", 60);
     assert.ok(first);
     assert.equal(first.run_id, run.id);
     assert.equal(first.status, "leased");
 
     assert.equal(await store.pauseRun(run.id, input.ownerId), true);
+    const pausedState = await pool.query("SELECT status FROM axiom_cloud.runs WHERE id=$1", [run.id]);
+    assert.equal(pausedState.rows[0].status, "paused");
     assert.equal(await store.claimNextJob("integration-worker-b", 60), null);
     assert.equal(await store.resumeRun(run.id, input.ownerId), true);
     assert.equal(await store.heartbeat(first.id, first.lease_token, 60), true);
@@ -83,6 +95,8 @@ test("Neon ledger migration and execution lifecycle work on real PostgreSQL", {
     const stopJob = await store.claimNextJob("integration-worker-stop", 60);
     assert.ok(stopJob);
     assert.equal(stopJob.run_id, stopRun.id);
+    assert.equal(await store.requestStop(stopRun.id, "wrong-owner"), false);
+    assert.equal(await store.heartbeat(stopJob.id, stopJob.lease_token, 60), true);
     assert.equal(await store.requestStop(stopRun.id, input.ownerId), true);
     assert.equal(await store.heartbeat(stopJob.id, stopJob.lease_token, 60), false);
     assert.equal(await store.finish(stopJob.id, stopJob.lease_token, "succeeded", { summary: "must be fenced" }), false);
