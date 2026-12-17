@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs/promises");
+const fsConstants = require("node:fs").constants;
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { execFile } = require("node:child_process");
@@ -164,6 +165,11 @@ function createCloudWorker(options = {}) {
   if (gateway.protocol !== "https:" || gateway.username || gateway.password) {
     throw new Error("OmniRoute must be configured as HTTPS without embedded credentials.");
   }
+  const sandboxExecutable = env.AXIOM_CLOUD_SANDBOX_EXECUTOR;
+  const sandboxProfile = env.AXIOM_CLOUD_SANDBOX_PROFILE;
+  if (process.platform !== "linux" || typeof sandboxExecutable !== "string" || !path.isAbsolute(sandboxExecutable) || sandboxProfile !== "linux-bwrap-egress-proxy-v1") {
+    throw new Error("Cloud execution is disabled until a verified Linux sandbox executor and egress-restricted profile are configured.");
+  }
   const model = env.AXIOM_CLOUD_OMNIROUTE_MODEL;
   if (typeof model !== "string" || !/^[A-Za-z0-9._/-]{1,160}$/.test(model)) {
     throw new Error("AXIOM_CLOUD_OMNIROUTE_MODEL must name an allowed OmniRoute model.");
@@ -248,7 +254,8 @@ function createCloudWorker(options = {}) {
       });
       const proxyEnvironment = await networkProxy.start();
       const runner = runWorker || createOpenCodeRunner({
-        model: "openai/" + model,
+        executable: sandboxExecutable,
+    model: "openai/" + model,
         environment: {
           OPENAI_BASE_URL: omniRouteBase.replace(/\/$/, ""),
           OPENAI_API_KEY: omniRouteKey,
@@ -374,6 +381,9 @@ function createCloudWorker(options = {}) {
 
   async function start() {
     if (activePromise) throw new Error("Cloud worker is already running.");
+    const sandboxStat = await fs.lstat(sandboxExecutable);
+    if (!sandboxStat.isFile() || sandboxStat.isSymbolicLink()) throw new Error("Sandbox executor must be a regular, non-symlink executable file.");
+    await fs.access(sandboxExecutable, fsConstants.X_OK);
     await fs.mkdir(workspaceRoot, { recursive: true, mode: 0o700 });
     const rootStat = await fs.lstat(workspaceRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Durable workspace root must be a real directory.");
