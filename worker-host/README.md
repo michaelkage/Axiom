@@ -31,7 +31,7 @@ Both require the `axiom-cloud-coordinator` Rust binary on PATH or at `AXIOM_CLOU
 
 Shared coordinator settings: `AXIOM_CLOUD_DATABASE_URL`, `AXIOM_RUNTIME_SIGNING_KEY_HEX` (at least 32 bytes of hex key material) and `AXIOM_RUNTIME_KEY_ID`.
 
-API settings: `AXIOM_CLOUD_API_TOKEN` (at least 32 characters), `AXIOM_CLOUD_TENANT_ID`, optional exact `AXIOM_CLOUD_ALLOWED_ORIGINS` and `AXIOM_CLOUD_ALLOWED_GIT_HOSTS`. The API derives tenant scope from its service configuration; request bodies cannot choose a tenant.
+API settings: `AXIOM_CLOUD_API_TOKEN` (at least 32 characters), `AXIOM_CLOUD_TENANT_ID`, optional exact `AXIOM_CLOUD_ALLOWED_ORIGINS` and `AXIOM_CLOUD_ALLOWED_NETWORK_HOSTS`. The API derives tenant scope from its service configuration; request bodies cannot choose a tenant.
 
 Worker settings: a dedicated PostgreSQL login that is a member of `axiom_worker`, with `AXIOM_WORKER_ID` exactly equal to that login; `OMNIROUTE_BASE_URL` (HTTPS), `OMNIROUTE_API_KEY`, `AXIOM_CLOUD_OMNIROUTE_MODEL`, `AXIOM_CLOUD_WORKSPACE_ROOT`, `AXIOM_CLOUD_WORKSPACE_DURABLE=1`, `AXIOM_CLOUD_SANDBOX_EXECUTOR`, its pinned `AXIOM_CLOUD_SANDBOX_EXECUTOR_SHA256`, `AXIOM_CLOUD_SANDBOX_PROFILE=linux-bwrap-egress-proxy-v1` and `AXIOM_CLOUD_DIRECT_EGRESS_GUARD=verified`.
 
