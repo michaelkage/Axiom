@@ -248,7 +248,7 @@ impl PostgresCoordinator {
     /// Reconciles failed or lease-expired attempts. This trusted API/scheduler
     /// operation verifies the ledger, marks crashed attempts interrupted, and
     /// moves eligible jobs through RETRY_WAIT before re-admission.
-    pub fn reconcile_expired_attempts(&self, limit: usize, occurred_at_ms: i64) -> RuntimeResult<usize> {
+    pub fn reconcile_expired_attempts(&self, limit: usize) -> RuntimeResult<usize> {
         if !(1..=100).contains(&limit) {
             return Err(RuntimeError::InvalidContract("reconciliation batch must be 1..=100".into()));
         }
@@ -289,7 +289,7 @@ impl PostgresCoordinator {
             let contract_hash: String = job.get::<_,String>(1).trim().to_owned();
             let state = parse_job_state(&job.get::<_,String>(2))?;
             let mut sequence: i64 = job.get(3);
-            let job_expiry: Option<SystemTime> = job.get(4);
+            let job_expired: bool = job.get(4);
             let attempt_id: Uuid = job.get(5);
             if !matches!(state,JobState::SandboxCreating | JobState::Executing) {
                 transaction.rollback()?;
@@ -297,16 +297,16 @@ impl PostgresCoordinator {
             }
 
             let lease = transaction.query_opt(
-                "SELECT attempt_id,expires_at FROM axiom_worker_leases WHERE job_id=$1 FOR UPDATE",
+                "SELECT attempt_id,(expires_at>clock_timestamp()) FROM axiom_worker_leases WHERE job_id=$1 FOR UPDATE",
                 &[&job_id],
             )?;
             if let Some(ref lease_row) = lease {
                 let lease_attempt: Uuid = lease_row.get(0);
-                let lease_expiry: SystemTime = lease_row.get(1);
+                let lease_active: bool = lease_row.get(1);
                 if lease_attempt != attempt_id {
                     return Err(RuntimeError::Integrity("current job attempt does not match its lease".into()));
                 }
-                if lease_expiry > SystemTime::now() {
+                if lease_active {
                     transaction.rollback()?;
                     continue;
                 }
@@ -331,7 +331,7 @@ impl PostgresCoordinator {
             }
 
             let max_attempts = contract_json.get("max_attempts").and_then(Value::as_u64).unwrap_or(3);
-            let job_expired = job_expiry.is_some_and(|expiry| expiry <= SystemTime::now());
+            let database_now_ms: i64 = transaction.query_one(\n                "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint",\n                &[],\n            )?.get(0);
             let retry_exhausted = u64::try_from(attempt_number).unwrap_or(u64::MAX) >= max_attempts;
             let previous: String = transaction.query_one(
                 "SELECT event_hash FROM axiom_job_events WHERE job_id=$1 AND sequence=$2",
@@ -343,7 +343,7 @@ impl PostgresCoordinator {
                 &contract_hash,&mut sequence,&mut previous_hash,
                 "WORKER_ATTEMPT_INTERRUPTED","axiom-recovery-service",
                 json!({"attempt_number":attempt_number,"previous_status":attempt_status,"reason":if finished_at.is_some() {"execution_failed"} else {"lease_expired"}}),
-                JobState::RetryWait,occurred_at_ms,
+                JobState::RetryWait,database_now_ms,
             )?;
 
             let (event_type,next_state,payload) = if job_expired {
@@ -356,7 +356,7 @@ impl PostgresCoordinator {
             append_trusted_event(
                 &mut transaction,&self.signing_key,&self.key_id,job_id,Some(attempt_id),
                 &contract_hash,&mut sequence,&mut previous_hash,
-                event_type,"axiom-recovery-service",payload,next_state,occurred_at_ms,
+                event_type,"axiom-recovery-service",payload,next_state,database_now_ms,
             )?;
             transaction.commit()?;
             recovered += 1;
