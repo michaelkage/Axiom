@@ -4,7 +4,7 @@ DO $$
 DECLARE
  v_job_a UUID:=gen_random_uuid(); v_job_b UUID:=gen_random_uuid(); v_job_c UUID:=gen_random_uuid();
  v_a RECORD; v_b RECORD; v_c1 RECORD; v_c2 RECORD; v_expiry TIMESTAMPTZ;
- v_lease_a UUID; v_lease_b UUID; v_lease_c UUID;
+ v_lease_a UUID; v_lease_b UUID; v_lease_c UUID; v_prev_hash CHAR(64);
 BEGIN
  INSERT INTO axiom_jobs(job_id,tenant_id,idempotency_key,contract_json,contract_hash,state) VALUES
  (v_job_a,'cloud-dispatch-test','dispatch-a','{"description":"job a"}',repeat('a',64),'ADMITTED'),
@@ -29,6 +29,16 @@ BEGIN
  IF NOT EXISTS(SELECT 1 FROM axiom_jobs WHERE job_id=v_a.claimed_job_id AND state='SANDBOX_CREATING') THEN
   RAISE EXCEPTION 'signed worker event did not advance the job lifecycle';
  END IF;
+ SELECT event_hash INTO v_prev_hash FROM axiom_job_events WHERE job_id=v_a.claimed_job_id AND sequence=1;
+ PERFORM axiom_append_worker_event(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
+ v_prev_hash,gen_random_uuid(),'WORKER_EXECUTION_STARTED','{"phase":"execution"}'::jsonb,
+ convert_to('{"phase":"execution"}','UTF8'),repeat('e',64),repeat('f',64),decode('01','hex'),
+ 'test-key',clock_timestamp(),'EXECUTING');
+ SELECT event_hash INTO v_prev_hash FROM axiom_job_events WHERE job_id=v_a.claimed_job_id AND sequence=2;
+ PERFORM axiom_append_worker_event(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
+ v_prev_hash,gen_random_uuid(),'WORKER_OUTPUT_SEALED','{"phase":"sealed"}'::jsonb,
+ convert_to('{"phase":"sealed"}','UTF8'),repeat('1',64),repeat('2',64),decode('01','hex'),
+ 'test-key',clock_timestamp(),'OUTPUT_SEALED');
  SELECT lease_id INTO v_lease_b FROM axiom_worker_leases WHERE job_id=v_b.claimed_job_id;
  SELECT axiom_heartbeat_attempt(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,30000,'RUNNING',
  's3://axiom-test/workspaces/a','s3://axiom-test/checkpoints/a') INTO v_expiry;
