@@ -22,6 +22,13 @@ BEGIN
   IF SQLERRM='worker unexpectedly claimed a second concurrent attempt' THEN RAISE; END IF;
  END;
  SELECT lease_id INTO v_lease_a FROM axiom_worker_leases WHERE job_id=v_a.claimed_job_id;
+ PERFORM axiom_append_worker_event(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
+ NULL,gen_random_uuid(),'WORKER_SANDBOX_STARTED','{"phase":"sandbox"}'::jsonb,
+ convert_to('{"phase":"sandbox"}','UTF8'),repeat('c',64),repeat('d',64),decode('01','hex'),
+ 'test-key',clock_timestamp(),'SANDBOX_CREATING');
+ IF NOT EXISTS(SELECT 1 FROM axiom_jobs WHERE job_id=v_a.claimed_job_id AND state='SANDBOX_CREATING') THEN
+  RAISE EXCEPTION 'signed worker event did not advance the job lifecycle';
+ END IF;
  SELECT lease_id INTO v_lease_b FROM axiom_worker_leases WHERE job_id=v_b.claimed_job_id;
  SELECT axiom_heartbeat_attempt(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,30000,'RUNNING',
  's3://axiom-test/workspaces/a','s3://axiom-test/checkpoints/a') INTO v_expiry;
@@ -44,6 +51,15 @@ BEGIN
  AND status='INTERRUPTED' AND finished_at IS NOT NULL) THEN
   RAISE EXCEPTION 'expired attempt was not retained as interrupted';
  END IF;
+ BEGIN
+  PERFORM axiom_append_worker_event(v_c1.claimed_job_id,v_c1.attempt_id,v_c1.lease_id,'worker-test-c',v_c1.fencing_token,
+  NULL,gen_random_uuid(),'WORKER_SANDBOX_STARTED','{"phase":"sandbox"}'::jsonb,
+  convert_to('{"phase":"sandbox"}','UTF8'),repeat('c',64),repeat('d',64),decode('01','hex'),
+  'test-key',clock_timestamp(),'SANDBOX_CREATING');
+  RAISE EXCEPTION 'expired worker unexpectedly appended a lifecycle event';
+ EXCEPTION WHEN OTHERS THEN
+  IF SQLERRM='expired worker unexpectedly appended a lifecycle event' THEN RAISE; END IF;
+ END;
  BEGIN
   PERFORM axiom_record_attempt_result(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
   'EXECUTION_SUCCEEDED',0,'stale replay',NULL);
