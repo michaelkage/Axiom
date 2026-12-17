@@ -150,7 +150,7 @@ function createS3ArtifactStore(options = {}) {
       throw new Error("Artifact reference is outside the configured bucket or integrity policy.");
     }
     let key;
-    try { key = decodeURIComponent(uri.pathname.replace(/^\\//, "")); }
+    try { key = decodeURIComponent(uri.pathname.replace(/^\//, "")); }
     catch { throw new Error("Artifact object key encoding is invalid."); }
     validateKey(key);
     if (!key.startsWith("axiom/")) throw new Error("Artifact object key is outside the Axiom namespace.");
