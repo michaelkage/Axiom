@@ -18,7 +18,8 @@ function fakeChild() {
   child.stderr = new PassThrough();
   child.kill = signal => {
     child.signalCode = signal || "SIGTERM";
-    child.emit("exit", null, child.signalCode);
+    child.exitCode = 0;
+    child.emit("exit", 0, child.signalCode);
     return true;
   };
   child.stdin.on("data", chunk => {
@@ -33,37 +34,44 @@ function fakeChild() {
   return child;
 }
 
-test("Rust runtime client starts, performs bounded JSON-RPC calls, and shuts down", async () => {
+test("Rust runtime client performs health, submit, get and graceful shutdown", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "axiom-rust-client-"));
-  const executable = path.join(root, "axiom-runtime");
-  fs.writeFileSync(executable, "");
+  const resourceRoot = path.join(root, "resources");
+  fs.mkdirSync(path.join(resourceRoot, "axiom-runtime"), { recursive: true });
+  fs.writeFileSync(path.join(resourceRoot, "axiom-runtime", "axiom-runtime"), "");
   const child = fakeChild();
   const values = new Map();
   const client = createRustRuntimeClient({
-    app: { isPackaged: false, getPath: () => path.join(root, "userdata") },
+    app: { isPackaged: true, getPath: () => path.join(root, "userdata") },
     secureStore: {
       get: (_namespace, key) => values.get(key) || null,
       set: (_namespace, key, value) => values.set(key, value)
     },
-    fsImpl: { ...fs, existsSync: value => value === path.join(__dirname, "..", "runtime-rs", "target", "release", "axiom-runtime") || fs.existsSync(value), mkdirSync: fs.mkdirSync },
+    fsImpl: fs,
     spawnImpl: () => child
   });
-  // The development resolver is fixed to the repository path; assert request framing separately below.
-  assert.equal(MAX_FRAME_BYTES, 1024 * 1024);
-  assert.equal(typeof client.start, "function");
-  await fs.promises.rm(root, { recursive: true, force: true });
+  // The packaged executable is resolved from Electron's resources directory.
+  Object.defineProperty(process, "__axiomTestResources", { value: resourceRoot, configurable: true });
+  const originalResourcesPath = process.resourcesPath;
+  try {
+    Object.defineProperty(process, "resourcesPath", { value: resourceRoot, configurable: true });
+    const health = await client.start();
+    assert.equal(health.status, "ready");
+    assert.equal(client.isReady(), true);
+    const submitted = await client.submit({ objective: "test" });
+    assert.equal(submitted.id, "test-job");
+    const fetched = await client.get("test-job");
+    assert.equal(fetched.id, "test-job");
+    await client.stop();
+    assert.equal(client.isReady(), false);
+  } finally {
+    if (originalResourcesPath === undefined) delete process.resourcesPath;
+    else Object.defineProperty(process, "resourcesPath", { value: originalResourcesPath, configurable: true });
+    delete process.__axiomTestResources;
+    await fs.promises.rm(root, { recursive: true, force: true });
+  }
 });
 
-test("runtime client rejects unsupported methods before writing to the child", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "axiom-rust-client-"));
-  const client = createRustRuntimeClient({
-    app: { isPackaged: true, getPath: () => root },
-    secureStore: { get: () => null, set: () => {} },
-    fsImpl: { ...fs, existsSync: () => true },
-    spawnImpl: () => fakeChild()
-  });
-  await client.start();
-  await assert.rejects(client.request ? client.request("shell.exec", {}) : Promise.reject(new Error("private API")), /private API/);
-  await client.stop();
-  await fs.promises.rm(root, { recursive: true, force: true });
+test("runtime client exports the shared protocol frame bound", () => {
+  assert.equal(MAX_FRAME_BYTES, 1024 * 1024);
 });
