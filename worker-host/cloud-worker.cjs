@@ -11,6 +11,7 @@ const { createOpenCodeRunner } = require("./host.cjs");
 const { createRemoteWorkspace } = require("../desktop/remote-workspace-runner.cjs");
 const { createNetworkPolicyProxy } = require("../desktop/network-policy-proxy.cjs");
 const { createOmniRouteModelProxy } = require("./cloud-model-proxy.cjs");
+const { createS3ArtifactStore } = require("./s3-artifact-store.cjs");
 
 const execFileAsync = promisify(execFile);
 const LEASE_TTL_MS = 30_000;
@@ -183,7 +184,7 @@ const SECRET_CONTENT_PATTERNS = [
   /\bBearer\s+[A-Za-z0-9._~+\/-]{24,}/i,
 ];
 
-async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, gitHome, originalGitConfig) {
+async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, gitHome, originalGitConfig, artifactStore) {
   const patchRoot = path.join(root, "artifacts", claim.job_id, claim.attempt_id);
   await fs.mkdir(patchRoot, { recursive: true, mode: 0o700 });
   await restoreTrustedGitConfig(workspacePath, originalGitConfig);
@@ -214,9 +215,25 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, 
   if (SECRET_CONTENT_PATTERNS.some(pattern => pattern.test(patchText))) {
     throw new Error("Execution patch contains a high-confidence credential pattern and was not sealed.");
   }
+  if (!artifactStore || typeof artifactStore.put !== "function") {
+    throw new Error("Shared immutable artifact storage is required before sealing execution output.");
+  }
   const patchDigest = patch.length ? crypto.createHash("sha256").update(patch).digest("hex") : null;
   const patchPath = patch.length ? path.join(patchRoot, "changes.patch") : null;
-  if (patchPath) await writeDurableFile(patchPath, patch);
+  let patchUri = null;
+  if (patchPath) {
+    await writeDurableFile(patchPath, patch);
+    const storedPatch = await artifactStore.put(
+      "axiom/" + claim.job_id + "/" + claim.attempt_id + "/changes.patch",
+      patch,
+      "application/vnd.axiom.git-patch",
+    );
+    if (storedPatch.digest !== patchDigest || storedPatch.sizeBytes !== patch.length ||
+        typeof storedPatch.uri !== "string" || !storedPatch.uri.startsWith("s3://")) {
+      throw new Error("Shared artifact store returned unverified patch metadata.");
+    }
+    patchUri = storedPatch.uri;
+  }
 
   const manifest = {
     schema_version: 1,
@@ -231,7 +248,7 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, 
     changed_paths: changedPaths,
     patch_digest: patchDigest,
     patch_bytes: patch.length,
-    patch_uri: patchPath ? "renderdisk://artifacts/" + claim.job_id + "/" + claim.attempt_id + "/changes.patch" : null,
+    patch_uri: patchUri,
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest));
   if (manifestBytes.length > 512 * 1024) throw new Error("Execution manifest exceeds the 512 KiB artifact limit.");
@@ -239,10 +256,19 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, 
   const manifestPath = path.join(patchRoot, "manifest.json");
   await writeDurableFile(manifestPath, manifestBytes);
   await syncDirectory(patchRoot);
+  const storedManifest = await artifactStore.put(
+    "axiom/" + claim.job_id + "/" + claim.attempt_id + "/manifest.json",
+    manifestBytes,
+    "application/json",
+  );
+  if (storedManifest.digest !== manifestDigest || storedManifest.sizeBytes !== manifestBytes.length ||
+      typeof storedManifest.uri !== "string" || !storedManifest.uri.startsWith("s3://")) {
+    throw new Error("Shared artifact store returned unverified manifest metadata.");
+  }
   return {
     manifest,
     manifestDigest,
-    manifestUri: "renderdisk://artifacts/" + claim.job_id + "/" + claim.attempt_id + "/manifest.json",
+    manifestUri: storedManifest.uri,
     patchUri: manifest.patch_uri,
   };
 }
@@ -276,6 +302,13 @@ function createCloudWorker(options = {}) {
   if (typeof model !== "string" || !/^[A-Za-z0-9._:/-]{1,160}$/.test(model)) {
     throw new Error("AXIOM_CLOUD_OMNIROUTE_MODEL must name an allowed OmniRoute model.");
   }
+  const artifactStore = options.artifactStore || createS3ArtifactStore({
+    endpoint: env.AXIOM_ARTIFACT_S3_ENDPOINT,
+    bucket: env.AXIOM_ARTIFACT_S3_BUCKET,
+    region: env.AXIOM_ARTIFACT_S3_REGION,
+    accessKeyId: env.AXIOM_ARTIFACT_S3_ACCESS_KEY_ID,
+    secretAccessKey: env.AXIOM_ARTIFACT_S3_SECRET_ACCESS_KEY,
+  });
 
   const coordinator = options.coordinator || createCloudCoordinatorClient({ mode: "worker", workerId });
   const runWorker = options.runWorker || null;
@@ -470,7 +503,7 @@ function createCloudWorker(options = {}) {
       if (controller.signal.aborted || lostRef.value) throw Object.assign(new Error("Worker execution was interrupted."), { name: "AbortError" });
 
       executionResult = execution;
-      const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution, gitHome, originalGitConfig);
+      const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution, gitHome, originalGitConfig, artifactStore);
       sealedResult = sealed;
       checkpointUriRef.value = sealed.manifestUri;
       await coordinator.call("worker.heartbeat", {
