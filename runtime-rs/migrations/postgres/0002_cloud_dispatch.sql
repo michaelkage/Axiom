@@ -66,7 +66,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION axiom_append_worker_event(
  p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
- p_event_id UUID,p_event_type TEXT,p_payload JSONB,p_payload_bytes BYTEA,
+ p_previous_hash CHAR(64),p_event_id UUID,p_event_type TEXT,p_payload JSONB,p_payload_bytes BYTEA,
  p_payload_digest CHAR(64),p_event_hash CHAR(64),p_signature BYTEA,p_key_id TEXT,
  p_occurred_at TIMESTAMPTZ,p_new_state TEXT
 ) RETURNS BIGINT
@@ -102,13 +102,14 @@ BEGIN
 
  SELECT event_hash INTO v_previous_hash FROM axiom_job_events
  WHERE job_id=p_job_id AND sequence=v_sequence;
- IF v_sequence>0 AND v_previous_hash IS NULL THEN
-  RAISE EXCEPTION 'job ledger predecessor is missing';
+ IF (v_sequence=0 AND p_previous_hash IS NOT NULL)
+ OR (v_sequence>0 AND (v_previous_hash IS NULL OR p_previous_hash IS DISTINCT FROM v_previous_hash)) THEN
+  RAISE EXCEPTION 'stale or missing job ledger predecessor';
  END IF;
 
  RETURN axiom_append_event(
   p_job_id,p_event_id,p_event_type,p_worker_id,p_attempt_id,
-  v_contract_hash,v_previous_hash,p_payload,p_payload_bytes,
+  v_contract_hash,p_previous_hash,p_payload,p_payload_bytes,
   p_payload_digest,p_event_hash,p_signature,p_key_id,p_occurred_at,p_new_state
  );
 END;
@@ -170,12 +171,12 @@ $$;
 
 REVOKE ALL ON axiom_job_attempts FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,CHAR,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) FROM PUBLIC;
 GRANT SELECT ON axiom_job_attempts TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) TO axiom_runtime;
-GRANT EXECUTE ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,CHAR,UUID,TEXT,JSONB,BYTEA,CHAR,CHAR,BYTEA,TEXT,TIMESTAMPTZ,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) TO axiom_runtime;
 COMMIT;
