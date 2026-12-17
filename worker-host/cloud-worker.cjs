@@ -394,8 +394,10 @@ function createCloudWorker(options = {}) {
         environmentAllowlist: GIT_ENV_ALLOWLIST,
         env: gitEnvironment(gitHome, proxyEnvironment),
       });
-      const baseCommitResult = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal, gitHome);
-      const baseCommit = String(baseCommitResult.stdout || "").trim();
+      const baseCommit = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal, gitHome);
+      if (!/^[a-f0-9]{40,64}$/i.test(baseCommit)) {
+        throw new Error("Git returned an invalid base commit object ID.");
+      }
       const gitConfigPath = path.join(workspace.workspacePath, ".git", "config");
       const originalGitConfig = await fs.readFile(gitConfigPath);
       if (originalGitConfig.length > 64 * 1024) throw new Error("Cloned repository Git configuration exceeds the safety limit.");
