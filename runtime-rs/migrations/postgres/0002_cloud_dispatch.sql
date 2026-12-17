@@ -28,11 +28,17 @@ BEGIN
  IF p_worker_id IS NULL OR length(p_worker_id) NOT BETWEEN 1 AND 128 OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000 THEN
   RAISE EXCEPTION 'invalid worker claim request';
  END IF;
+ WITH expired_attempts AS (
+  SELECT attempt.attempt_id
+  FROM axiom_job_attempts AS attempt
+  JOIN axiom_worker_leases AS lease ON lease.job_id=attempt.job_id
+   AND lease.attempt_id=attempt.attempt_id AND lease.lease_id=attempt.lease_id
+   AND lease.fencing_token=attempt.fencing_token
+  WHERE lease.expires_at<=clock_timestamp() AND attempt.finished_at IS NULL
+  FOR UPDATE OF lease, attempt SKIP LOCKED
+ )
  UPDATE axiom_job_attempts AS attempt SET status='INTERRUPTED', finished_at=clock_timestamp(), heartbeat_at=clock_timestamp()
- FROM axiom_worker_leases AS lease
- WHERE lease.job_id=attempt.job_id AND lease.attempt_id=attempt.attempt_id
- AND lease.lease_id=attempt.lease_id AND lease.fencing_token=attempt.fencing_token
- AND lease.expires_at<=clock_timestamp() AND attempt.finished_at IS NULL;
+ FROM expired_attempts AS expired WHERE attempt.attempt_id=expired.attempt_id;
  IF EXISTS (SELECT 1 FROM axiom_job_attempts AS active_attempt WHERE active_attempt.worker_id=p_worker_id AND active_attempt.finished_at IS NULL) THEN
   RAISE EXCEPTION 'worker already owns an active attempt';
  END IF;
@@ -48,6 +54,8 @@ BEGIN
  v_attempt_id := gen_random_uuid(); v_lease_id := gen_random_uuid();
  SELECT lease.fencing_token, lease.expires_at INTO v_fencing_token, v_lease_expires_at
  FROM axiom_acquire_lease(v_job_id,v_attempt_id,v_lease_id,p_worker_id,p_lease_ttl_ms) AS lease;
+ UPDATE axiom_job_attempts SET status='INTERRUPTED', finished_at=clock_timestamp(), heartbeat_at=clock_timestamp()
+ WHERE job_id=v_job_id AND finished_at IS NULL;
  INSERT INTO axiom_job_attempts(attempt_id,job_id,attempt_number,worker_id,lease_id,fencing_token,status)
  VALUES(v_attempt_id,v_job_id,v_attempt_number,p_worker_id,v_lease_id,v_fencing_token,'CLAIMED');
  RETURN QUERY SELECT v_job_id,v_attempt_id,v_attempt_number,v_contract,v_contract_hash,v_fencing_token,v_lease_expires_at;
