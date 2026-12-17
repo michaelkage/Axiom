@@ -47,7 +47,7 @@ function requiredText(value, maxBytes, name) {
 }
 
 function parseAllowedHosts(env) {
-  const values = String(env.AXIOM_CLOUD_ALLOWED_GIT_HOSTS || "github.com,api.github.com,objects.githubusercontent.com,raw.githubusercontent.com")
+  const values = String(env.AXIOM_CLOUD_ALLOWED_NETWORK_HOSTS || env.AXIOM_CLOUD_ALLOWED_GIT_HOSTS || "github.com,api.github.com,objects.githubusercontent.com,raw.githubusercontent.com")
     .split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
   const hosts = new Set(values);
   for (const host of hosts) {
@@ -59,7 +59,7 @@ function parseAllowedHosts(env) {
   if (typeof omniRoute !== "string" || !omniRoute.trim()) throw new Error("OMNIROUTE_BASE_URL is required for cloud model execution.");
   if (omniRoute) {
     const url = new URL(omniRoute);
-    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("OMNIROUTE_BASE_URL must be HTTPS without embedded credentials, query strings or fragments.");
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || (url.port && url.port !== "443")) throw new Error("OMNIROUTE_BASE_URL must use HTTPS port 443 without embedded credentials, query strings or fragments.");
     hosts.add(url.hostname.toLowerCase());
   }
   return [...hosts].sort();
