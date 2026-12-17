@@ -2,9 +2,9 @@
 BEGIN;
 DO $$
 DECLARE
- v_job_a UUID:=gen_random_uuid(); v_job_b UUID:=gen_random_uuid(); v_job_c UUID:=gen_random_uuid();
- v_a RECORD; v_b RECORD; v_c1 RECORD; v_c2 RECORD; v_expiry TIMESTAMPTZ;
- v_lease_a UUID; v_lease_b UUID; v_prev_hash CHAR(64);
+ v_job_a UUID:=gen_random_uuid(); v_job_b UUID:=gen_random_uuid(); v_job_c UUID:=gen_random_uuid(); v_job_d UUID:=gen_random_uuid();
+ v_a RECORD; v_b RECORD; v_c1 RECORD; v_c2 RECORD; v_d RECORD; v_expiry TIMESTAMPTZ;
+ v_lease_a UUID; v_lease_b UUID; v_lease_d UUID; v_prev_hash CHAR(64);
  v_idem_first RECORD; v_idem_second RECORD;
  v_idem_job UUID:=gen_random_uuid(); v_idem_retry UUID:=gen_random_uuid();
 BEGIN
@@ -46,7 +46,8 @@ BEGIN
  INSERT INTO axiom_jobs(job_id,tenant_id,idempotency_key,contract_json,contract_hash,state) VALUES
  (v_job_a,'cloud-dispatch-test','dispatch-a','{"description":"job a"}',repeat('a',64),'ADMITTED'),
  (v_job_b,'cloud-dispatch-test','dispatch-b','{"description":"job b"}',repeat('b',64),'ADMITTED'),
- (v_job_c,'cloud-dispatch-test','dispatch-c','{"description":"job c"}',repeat('c',64),'ADMITTED');
+ (v_job_c,'cloud-dispatch-test','dispatch-c','{"description":"job c"}',repeat('c',64),'ADMITTED'),
+ (v_job_d,'cloud-dispatch-test','dispatch-d','{"description":"job d"}',repeat('d',64),'ADMITTED');
  SELECT * INTO v_a FROM axiom_claim_next_job('worker-test-a',30000);
  IF v_a.claimed_job_id IS NULL THEN RAISE EXCEPTION 'first worker did not claim an admitted job'; END IF;
  SELECT * INTO v_b FROM axiom_claim_next_job('worker-test-b',30000);
@@ -97,6 +98,21 @@ BEGIN
  IF NOT EXISTS(SELECT 1 FROM axiom_job_attempts WHERE attempt_id=v_c1.attempt_id
  AND status='INTERRUPTED' AND finished_at IS NOT NULL) THEN
   RAISE EXCEPTION 'expired attempt was not retained as interrupted';
+ END IF;
+ SELECT * INTO v_d FROM axiom_claim_next_job('worker-test-e',1000);
+ IF v_d.claimed_job_id IS DISTINCT FROM v_job_d THEN RAISE EXCEPTION 'recovery test job was not claimed'; END IF;
+ SELECT lease_id INTO v_lease_d FROM axiom_worker_leases WHERE job_id=v_job_d;
+ PERFORM axiom_append_worker_event(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,
+ NULL,gen_random_uuid(),'WORKER_SANDBOX_STARTED','{"phase":"sandbox"}'::jsonb,
+ convert_to('{"phase":"sandbox"}','UTF8'),repeat('3',64),repeat('4',64),decode('01','hex'),
+ 'test-key',clock_timestamp(),'SANDBOX_CREATING');
+ PERFORM pg_sleep(1.1);
+ IF NOT axiom_mark_expired_attempt_interrupted(v_d.claimed_job_id,v_d.attempt_id) THEN
+  RAISE EXCEPTION 'expired worker attempt was not marked interrupted by the coordinator recovery capability';
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM axiom_job_attempts WHERE attempt_id=v_d.attempt_id
+ AND status='INTERRUPTED' AND finished_at IS NOT NULL) THEN
+  RAISE EXCEPTION 'recovery capability did not persist interrupted attempt status';
  END IF;
  BEGIN
   PERFORM axiom_append_worker_event(v_c1.claimed_job_id,v_c1.attempt_id,v_c1.lease_id,'worker-test-c',v_c1.fencing_token,
