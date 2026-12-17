@@ -8,6 +8,7 @@ const { promisify } = require("node:util");
 const { createCloudCoordinatorClient } = require("./cloud-coordinator-client.cjs");
 const { createOpenCodeRunner } = require("./host.cjs");
 const { createRemoteWorkspace } = require("../desktop/remote-workspace-runner.cjs");
+const { createNetworkPolicyProxy } = require("../desktop/network-policy-proxy.cjs");
 
 const execFileAsync = promisify(execFile);
 const LEASE_TTL_MS = 30_000;
@@ -169,10 +170,7 @@ function createCloudWorker(options = {}) {
   }
 
   const coordinator = options.coordinator || createCloudCoordinatorClient({ mode: "worker", workerId });
-  const runner = options.runWorker || createOpenCodeRunner({
-    model: "openai/" + model,
-    environment: { OPENAI_BASE_URL: omniRouteBase.replace(/\/$/, ""), OPENAI_API_KEY: omniRouteKey },
-  });
+  const runWorker = options.runWorker || null;
   const onLog = options.onLog || (message => process.stderr.write(redact(message) + "\n"));
   const pollMs = Math.max(1_000, Math.min(Number(options.pollMs || env.AXIOM_CLOUD_POLL_MS || 3_000), 30_000));
   let stopping = false;
@@ -220,6 +218,7 @@ function createCloudWorker(options = {}) {
     let executionResult = null;
     let workspacePath = null;
     let stopHeartbeat = () => {};
+    let networkProxy = null;
     const heartbeatDeadline = setTimeout(() => controller.abort(), task.wallTimeMs);
     heartbeatDeadline.unref?.();
 
@@ -241,6 +240,21 @@ function createCloudWorker(options = {}) {
         repository_host: new URL(task.repositoryUrl).hostname,
         branch: task.branch,
       });
+      const allowedHosts = new Set(claim.contract.isolation.network.allowlist.map(host => String(host).toLowerCase()));
+      networkProxy = createNetworkPolicyProxy({
+        authorize: request => allowedHosts.has(request.hostname) &&
+          ((request.protocol === "https:" && request.port === 443) || (request.protocol === "http:" && request.port === 80)),
+        onBlocked: event => onLog("Outbound request blocked for " + String(event.url).slice(0, 240) + ": " + String(event.reason).slice(0, 240)),
+      });
+      const proxyEnvironment = await networkProxy.start();
+      const runner = runWorker || createOpenCodeRunner({
+        model: "openai/" + model,
+        environment: {
+          OPENAI_BASE_URL: omniRouteBase.replace(/\/$/, ""),
+          OPENAI_API_KEY: omniRouteKey,
+          ...proxyEnvironment,
+        },
+      });
       await coordinator.call("worker.heartbeat", {
         lease: leaseRef.value,
         lease_ttl_ms: LEASE_TTL_MS,
@@ -261,6 +275,7 @@ function createCloudWorker(options = {}) {
         workspacePath,
         signal: controller.signal,
         environmentAllowlist: GIT_ENV_ALLOWLIST,
+        env: proxyEnvironment,
       });
       const baseCommit = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal);
       provisioningRef.value = false;
@@ -351,6 +366,7 @@ function createCloudWorker(options = {}) {
     } finally {
       clearTimeout(heartbeatDeadline);
       stopHeartbeat();
+      if (networkProxy) await networkProxy.stop().catch(() => undefined);
       if (activeController === controller) activeController = null;
       if (workspacePath) onLog("Retained workspace on durable worker disk: " + workspaceUri);
     }
