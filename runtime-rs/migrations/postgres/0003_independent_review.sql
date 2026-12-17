@@ -114,8 +114,26 @@ BEGIN
 
     SELECT review.review_id INTO v_existing
       FROM axiom_review_decisions AS review
-     WHERE review.request_id=p_request_id;
+     WHERE review.request_id=p_request_id
+     FOR SHARE;
     IF FOUND THEN
+        IF NOT EXISTS (
+            SELECT 1
+              FROM axiom_review_decisions AS review
+             WHERE review.review_id=v_existing
+               AND review.job_id=p_job_id
+               AND review.attempt_id=p_attempt_id
+               AND review.tenant_id=p_tenant_id
+               AND review.reviewer_id=p_reviewer_id
+               AND review.decision=p_decision
+               AND review.artifact_digest=p_artifact_digest
+               AND review.rubric_version=p_rubric_version
+               AND review.model_id=p_model_id
+               AND review.summary=p_summary
+               AND review.findings=p_findings
+        ) THEN
+            RAISE EXCEPTION 'review request id was reused with a different decision envelope';
+        END IF;
         RETURN v_existing;
     END IF;
 
