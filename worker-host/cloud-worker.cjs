@@ -114,6 +114,22 @@ async function git(directory, args, signal) {
   return result.stdout.trim();
 }
 
+async function writeDurableFile(destination, contents) {
+  const handle = await fs.open(destination, "w", 0o600);
+  try {
+    await handle.writeFile(contents);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function syncDirectory(directory) {
+  const handle = await fs.open(directory, "r");
+  try { await handle.sync(); }
+  finally { await handle.close(); }
+}
+
 async function sealWorkspace(root, claim, workspacePath, baseCommit, execution) {
   const patchRoot = path.join(root, "artifacts", claim.job_id, claim.attempt_id);
   await fs.mkdir(patchRoot, { recursive: true, mode: 0o700 });
@@ -135,7 +151,7 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution) 
   if (patch.length > MAX_PATCH_BYTES) throw new Error("Patch exceeds the 8 MiB artifact limit.");
   const patchDigest = patch.length ? crypto.createHash("sha256").update(patch).digest("hex") : null;
   const patchPath = patch.length ? path.join(patchRoot, "changes.patch") : null;
-  if (patchPath) await fs.writeFile(patchPath, patch, { mode: 0o600 });
+  if (patchPath) await writeDurableFile(patchPath, patch);
 
   const manifest = {
     schema_version: 1,
@@ -155,7 +171,8 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution) 
   if (manifestBytes.length > 512 * 1024) throw new Error("Execution manifest exceeds the 512 KiB artifact limit.");
   const manifestDigest = crypto.createHash("sha256").update(manifestBytes).digest("hex");
   const manifestPath = path.join(patchRoot, "manifest.json");
-  await fs.writeFile(manifestPath, manifestBytes, { mode: 0o600 });
+  await writeDurableFile(manifestPath, manifestBytes);
+  await syncDirectory(patchRoot);
   return {
     manifest,
     manifestDigest,
