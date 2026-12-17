@@ -363,6 +363,8 @@ function createCloudWorker(options = {}) {
         environment: {
           HOME: sandboxHome,
           USERPROFILE: sandboxHome,
+          APPDATA: path.join(sandboxHome, "AppData", "Roaming"),
+          LOCALAPPDATA: path.join(sandboxHome, "AppData", "Local"),
           XDG_CONFIG_HOME: path.join(sandboxHome, "config"),
           XDG_DATA_HOME: path.join(sandboxHome, "data"),
           XDG_CACHE_HOME: path.join(sandboxHome, "cache"),
@@ -478,6 +480,7 @@ function createCloudWorker(options = {}) {
     await fs.mkdir(workspaceRoot, { recursive: true, mode: 0o700 });
     const rootStat = await fs.lstat(workspaceRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Durable workspace root must be a real directory.");
+    if (await fs.realpath(workspaceRoot) !== workspaceRoot) throw new Error("Durable workspace root must not traverse symbolic-link directories.");
     await coordinator.start();
     stopping = false;
     activePromise = (async () => {
