@@ -53,7 +53,7 @@ BEGIN
  (v_job_a,'cloud-dispatch-test','dispatch-a','{"description":"job a"}',repeat('a',64),'ADMITTED'),
  (v_job_b,'cloud-dispatch-test','dispatch-b','{"description":"job b"}',repeat('b',64),'ADMITTED'),
  (v_job_c,'cloud-dispatch-test','dispatch-c','{"description":"job c"}',repeat('c',64),'ADMITTED'),
- (v_job_d,'cloud-dispatch-test','dispatch-d','{"description":"job d"}',repeat('d',64),'ADMITTED');
+ (v_job_d,'cloud-dispatch-test','dispatch-d','{"description":"job d","budget":{"max_tokens":10000}}',repeat('d',64),'ADMITTED');
  SELECT * INTO v_a FROM axiom_claim_next_job('worker-test-a',30000);
  IF v_a.claimed_job_id IS NULL THEN RAISE EXCEPTION 'first worker did not claim an admitted job'; END IF;
  SELECT * INTO v_b FROM axiom_claim_next_job('worker-test-b',30000);
@@ -112,6 +112,24 @@ BEGIN
  NULL,gen_random_uuid(),'WORKER_SANDBOX_STARTED','{"phase":"sandbox"}'::jsonb,
  convert_to('{"phase":"sandbox"}','UTF8'),repeat('3',64),repeat('4',64),decode(repeat('01',32),'hex'),
  'test-key',clock_timestamp(),'SANDBOX_CREATING');
+ PERFORM axiom_append_worker_event(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,
+ repeat('4',64),gen_random_uuid(),'WORKER_EXECUTION_STARTED','{"phase":"execution"}'::jsonb,
+ convert_to('{"phase":"execution"}','UTF8'),repeat('5',64),repeat('6',64),decode(repeat('01',32),'hex'),
+ 'test-key',clock_timestamp(),'EXECUTING');
+ PERFORM axiom_heartbeat_attempt(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,30000,'RUNNING',NULL,NULL);
+ IF axiom_reserve_model_tokens(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,8192)<>8192 THEN
+  RAISE EXCEPTION 'first model token reservation was not granted';
+ END IF;
+ IF axiom_reserve_model_tokens(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,8192)<>1808 THEN
+  RAISE EXCEPTION 'model token reservation did not respect the remaining job budget';
+ END IF;
+ IF axiom_reserve_model_tokens(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,8192)<>0 THEN
+  RAISE EXCEPTION 'model token reservation exceeded the cumulative job budget';
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM axiom_job_attempts WHERE attempt_id=v_d.attempt_id AND tokens_reserved=10000) THEN
+  RAISE EXCEPTION 'cumulative model token reservations were not persisted';
+ END IF;
+ PERFORM axiom_heartbeat_attempt(v_d.claimed_job_id,v_d.attempt_id,v_lease_d,'worker-test-e',v_d.fencing_token,1000,'RUNNING',NULL,NULL);
  PERFORM pg_sleep(1.1);
  IF NOT axiom_mark_expired_attempt_interrupted(v_d.claimed_job_id,v_d.attempt_id) THEN
   RAISE EXCEPTION 'expired worker attempt was not marked interrupted by the coordinator recovery capability';
