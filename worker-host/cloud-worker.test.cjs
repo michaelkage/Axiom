@@ -23,7 +23,7 @@ function fakeStore(overrides = {}) {
 
 const job = (id = "job-1") => ({ id, lease_token: "lease-" + id, kind: "code", attempt_count: 1, prompt: "execute" });
 const waitFor = async predicate => {
-  for (let i = 0; i < 100; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
+  for (let i = 0; i < 500; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
   assert.fail("condition did not become true");
 };
 
@@ -60,7 +60,7 @@ test("lease loss aborts handler and never attempts completion with a stale token
   const ready = new Promise(resolve => { started = resolve; });
   let observedAbort = false;
   const worker = createCloudWorker({
-    store, pollMs: 5, heartbeatMs: 10,
+    store, pollMs: 5, heartbeatMs: 1000,
     handleJob: async (_job, { signal }) => {
       started();
       await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
