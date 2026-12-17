@@ -37,6 +37,14 @@ struct GetParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AdmitParams {
+    tenant_id: String,
+    job_id: Uuid,
+    occurred_at_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VerifyParams {
     tenant_id: String,
     job_id: Uuid,
@@ -141,6 +149,11 @@ fn dispatch(
             let snapshot = coordinator.get(&request.tenant_id, request.job_id).map_err(map_error)?;
             serde_json::to_value(snapshot).map_err(|_| (-32000, "could not encode job snapshot"))
         }
+        "job.admit" if mode == Mode::Api => {
+            let request: AdmitParams = decode(params)?;
+            let snapshot = coordinator.admit_job(&request.tenant_id,request.job_id,request.occurred_at_ms).map_err(map_error)?;
+            serde_json::to_value(snapshot).map_err(|_| (-32000, "could not encode admitted job snapshot"))
+        }
         "job.verify_ledger" if mode == Mode::Api => {
             let request: VerifyParams = decode(params)?;
             coordinator.verify_ledger(&request.tenant_id, request.job_id).map_err(map_error)?;
@@ -188,7 +201,7 @@ fn dispatch(
             ).map_err(map_error)?;
             Ok(json!({ "recorded": true }))
         }
-        "job.submit" | "job.get" | "job.verify_ledger" if mode == Mode::Worker => {
+        "job.submit" | "job.get" | "job.admit" | "job.verify_ledger" if mode == Mode::Worker => {
             Err((-32601, "method is unavailable to worker database identities"))
         }
         "worker.claim" | "worker.heartbeat" | "worker.event" | "worker.result" if mode == Mode::Api => {
