@@ -199,6 +199,7 @@ fn main() {
 }
 
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,23 +207,23 @@ mod tests {
 
     #[test]
     fn reads_multiple_bounded_frames_without_crossing_boundaries() {
-        let mut input = Cursor::new(b"{\\"id\\":1}\\n{\\"id\\":2}\\n".to_vec());
-        assert_eq!(read_frame(&mut input).unwrap(), Some(br#"{\\"id\\":1}"#.to_vec()));
-        assert_eq!(read_frame(&mut input).unwrap(), Some(br#"{\\"id\\":2}"#.to_vec()));
+        let mut input = Cursor::new(b"{\"id\":1}\n{\"id\":2}\n".to_vec());
+        assert_eq!(read_frame(&mut input).unwrap(), Some(br#"{"id":1}"#.to_vec()));
+        assert_eq!(read_frame(&mut input).unwrap(), Some(br#"{"id":2}"#.to_vec()));
         assert_eq!(read_frame(&mut input).unwrap(), None);
     }
 
     #[test]
     fn accepts_a_final_frame_without_a_trailing_newline() {
-        let mut input = Cursor::new(b"{\\"id\\":1}".to_vec());
-        assert_eq!(read_frame(&mut input).unwrap(), Some(br#"{\\"id\\":1}"#.to_vec()));
+        let mut input = Cursor::new(b"{\"id\":1}".to_vec());
+        assert_eq!(read_frame(&mut input).unwrap(), Some(br#"{"id":1}"#.to_vec()));
         assert_eq!(read_frame(&mut input).unwrap(), None);
     }
 
     #[test]
     fn rejects_and_drains_oversized_frames_before_reading_the_next_request() {
         let mut bytes = vec![b'x'; MAX_FRAME_BYTES + 1];
-        bytes.extend_from_slice(b"\\n{}\\n");
+        bytes.extend_from_slice(b"\n{}\n");
         let mut input = Cursor::new(bytes);
         assert_eq!(read_frame(&mut input).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(read_frame(&mut input).unwrap(), Some(b"{}".to_vec()));
