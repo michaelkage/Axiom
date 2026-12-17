@@ -23,4 +23,4 @@ RUN chmod 0755 /usr/local/bin/axiom-cloud-coordinator \
 USER node
 WORKDIR /app/worker-host
 EXPOSE 8788
-CMD ["node", "cloud-api-server.cjs"]
+CMD ["node", "cloud-api-entrypoint.cjs"]
