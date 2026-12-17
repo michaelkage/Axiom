@@ -20,6 +20,25 @@ Run npm start from this directory. The default bind address is 127.0.0.1. For re
 
 All endpoints require Authorization: Bearer TOKEN. Job metadata, bounded logs and patch availability are persisted. Active jobs found after an unclean restart become interrupted and are never retried. Their workspaces are retained for inspection. The host clones a clean isolated checkout and invokes opencode run using an argument array, not a shell string. After successful execution it captures a binary-capable Git diff into a separate private patch file. Patch capture refuses secret-like filenames (for example .env, credential/secret files and private keys) and enforces the 8 MiB transfer limit. It does not commit or push changes; review and publication remain explicit client actions.
 
+## Neon-backed cloud services
+
+The legacy Worker Host above stores local job metadata on its host disk. It is not the cloud source of truth. The separate cloud services use the Rust PostgreSQL coordinator and are launched independently:
+
+- `npm run start:cloud-api`: authenticated, tenant-scoped API service.
+- `npm run start:cloud-worker`: single-concurrency background worker service.
+
+Both require the `axiom-cloud-coordinator` Rust binary on PATH or at `AXIOM_CLOUD_COORDINATOR_BIN`. Build it with `cargo build --release --manifest-path runtime-rs/Cargo.toml --bin axiom-cloud-coordinator`.
+
+Shared coordinator settings: `AXIOM_CLOUD_DATABASE_URL`, `AXIOM_RUNTIME_SIGNING_KEY_HEX` (at least 32 bytes of hex key material) and `AXIOM_RUNTIME_KEY_ID`.
+
+API settings: `AXIOM_CLOUD_API_TOKEN` (at least 32 characters), `AXIOM_CLOUD_TENANT_ID`, optional exact `AXIOM_CLOUD_ALLOWED_ORIGINS` and `AXIOM_CLOUD_ALLOWED_GIT_HOSTS`. The API derives tenant scope from its service configuration; request bodies cannot choose a tenant.
+
+Worker settings: a dedicated PostgreSQL login that is a member of `axiom_worker`, with `AXIOM_WORKER_ID` exactly equal to that login; `OMNIROUTE_BASE_URL` (HTTPS), `OMNIROUTE_API_KEY`, `AXIOM_CLOUD_OMNIROUTE_MODEL`, `AXIOM_CLOUD_WORKSPACE_ROOT`, `AXIOM_CLOUD_WORKSPACE_DURABLE=1`, `AXIOM_CLOUD_SANDBOX_EXECUTOR` and `AXIOM_CLOUD_SANDBOX_PROFILE=linux-bwrap-egress-proxy-v1`.
+
+Attach a Render persistent disk at the workspace root. The durable flag is an explicit operator assertion, not automatic disk detection. The worker refuses to start without a configured Linux sandbox wrapper; no verified wrapper is bundled in this milestone. The network policy proxy enforces allowlisted host/port, public DNS and TLS SNI for traffic that uses it, but direct egress from child processes is not yet blocked at the OS/container level. Do not run untrusted model-generated code until the sandbox wrapper and direct-egress restriction have been independently validated.
+
+The first worker uses a single attached disk and retains workspaces/artifacts there. This is not shared storage, does not yet restore a previous attempt's workspace, and is not suitable for multiple worker replicas. A shared object-storage adapter and verified checkpoint restore are follow-up work. The cloud API currently exposes job submission and lookup; event streaming, cancellation, retry scheduling, reviewer automation, artifact download and approval UI are not complete.
+
 ## Axiom desktop connection
 
 In Axiom, open **Persistent cloud workspaces**, enter the HTTPS Worker Host URL, the same Git repository URL used by the open local project, the base branch, and the host bearer token. Save the settings, test the connection, then enable remote workers. The bearer token and connection settings are stored in OS-backed secure storage and are not exposed to the renderer. New parallel worker tasks are submitted to the host; after completion Axiom downloads the bounded patch, verifies that the configured repository matches one of the local Git remotes, applies the patch to a detached local worktree, and opens the normal diff/quality-gate review flow. It never auto-integrates remote changes. Jobs remain on the host if the desktop closes and can be listed, cancelled or imported for review after reconnecting.
