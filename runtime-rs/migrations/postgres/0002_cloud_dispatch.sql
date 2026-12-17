@@ -202,6 +202,41 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION axiom_lock_job_for_update(p_job_id UUID,p_tenant_id TEXT)
+RETURNS TABLE(contract_json JSONB,contract_hash CHAR(64),state TEXT,sequence BIGINT,job_expired BOOLEAN,current_attempt_id UUID)
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $lock_job$
+BEGIN
+ RETURN QUERY
+ SELECT job.contract_json,job.contract_hash,job.state,job.sequence,
+        (job.expires_at IS NOT NULL AND job.expires_at<=clock_timestamp()),job.current_attempt_id
+ FROM axiom_jobs AS job
+ WHERE job.job_id=p_job_id AND job.tenant_id=p_tenant_id
+ FOR UPDATE;
+END;
+$lock_job$;
+
+CREATE OR REPLACE FUNCTION axiom_lock_recovery_lease(p_job_id UUID)
+RETURNS TABLE(attempt_id UUID,lease_active BOOLEAN)
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $lock_recovery_lease$
+BEGIN
+ RETURN QUERY
+ SELECT lease.attempt_id,(lease.expires_at>clock_timestamp())
+ FROM axiom_worker_leases AS lease WHERE lease.job_id=p_job_id FOR UPDATE;
+END;
+$lock_recovery_lease$;
+
+CREATE OR REPLACE FUNCTION axiom_lock_recovery_attempt(p_job_id UUID,p_attempt_id UUID)
+RETURNS TABLE(attempt_number INTEGER,status TEXT,finished_at TIMESTAMPTZ)
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $lock_recovery_attempt$
+BEGIN
+ RETURN QUERY
+ SELECT attempt.attempt_number,attempt.status,attempt.finished_at
+ FROM axiom_job_attempts AS attempt
+ WHERE attempt.job_id=p_job_id AND attempt.attempt_id=p_attempt_id
+ FOR UPDATE;
+END;
+$lock_recovery_attempt$;
+
 CREATE OR REPLACE FUNCTION axiom_mark_expired_attempt_interrupted(
  p_job_id UUID,p_attempt_id UUID
 ) RETURNS BOOLEAN
@@ -282,6 +317,9 @@ REVOKE ALL ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,CHAR
 REVOKE ALL ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_mark_expired_attempt_interrupted(UUID,UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_lock_job_for_update(UUID,TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_lock_recovery_lease(UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_lock_recovery_attempt(UUID,UUID) FROM PUBLIC;
 GRANT SELECT ON axiom_job_attempts TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_worker_event_context(UUID,UUID,UUID,TEXT,BIGINT) TO axiom_runtime;
@@ -289,6 +327,9 @@ GRANT EXECUTE ON FUNCTION axiom_append_worker_event(UUID,UUID,UUID,TEXT,BIGINT,C
 GRANT EXECUTE ON FUNCTION axiom_heartbeat_attempt(UUID,UUID,UUID,TEXT,BIGINT,BIGINT,TEXT,TEXT,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_record_attempt_result(UUID,UUID,UUID,TEXT,BIGINT,TEXT,INTEGER,TEXT,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_mark_expired_attempt_interrupted(UUID,UUID) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_lock_job_for_update(UUID,TEXT) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_lock_recovery_lease(UUID) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_lock_recovery_attempt(UUID,UUID) TO axiom_runtime;
 
 DO $worker_role$ BEGIN
  CREATE ROLE axiom_worker NOLOGIN;
