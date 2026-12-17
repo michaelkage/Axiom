@@ -43,6 +43,7 @@ function createNeonExecutionStore(options = {}) {
       const maxCostMicrousd = Number.isSafeInteger(input.maxCostMicrousd) ? input.maxCostMicrousd : 0;
       if (maxCostMicrousd < 0) throw new RangeError("maxCostMicrousd cannot be negative.");
       return transaction(async client => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [ownerId + ":" + idempotencyKey]);
         const existing = await client.query(
           "SELECT id, status, created_at FROM axiom_cloud.runs WHERE owner_id = $1 AND metadata->>'idempotency_key' = $2 LIMIT 1",
           [ownerId, idempotencyKey]
