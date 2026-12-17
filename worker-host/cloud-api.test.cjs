@@ -57,6 +57,7 @@ test("cloud API authenticates, submits and admits with server-owned tenant scope
     async close() {},
     async call(method, params) {
       calls.push({ method, params });
+      if (method === "job.reconcile") return { recovered: 0 };
       if (method === "job.submit") return { job_id: params.contract.job_id, state: "RECEIVED" };
       if (method === "job.admit") return { job_id: params.job_id, state: "ADMITTED" };
       if (method === "job.get") return { job_id: params.job_id, state: "ADMITTED" };
@@ -87,16 +88,19 @@ test("cloud API authenticates, submits and admits with server-owned tenant scope
   assert.equal(response.status, 202);
   const body = await response.json();
   assert.equal(body.job.state, "ADMITTED");
-  assert.equal(calls[0].method, "job.submit");
-  assert.equal(calls[0].params.contract.tenant_id, env.AXIOM_CLOUD_TENANT_ID);
-  assert.equal(calls[1].method, "job.admit");
-  assert.equal(calls[1].params.tenant_id, env.AXIOM_CLOUD_TENANT_ID);
+  const submitCall = calls.find(call => call.method === "job.submit");
+  const admitCall = calls.find(call => call.method === "job.admit");
+  assert.ok(submitCall);
+  assert.equal(submitCall.params.contract.tenant_id, env.AXIOM_CLOUD_TENANT_ID);
+  assert.ok(admitCall);
+  assert.equal(admitCall.params.tenant_id, env.AXIOM_CLOUD_TENANT_ID);
 
   const lookup = await fetch(base + "/v1/jobs/" + body.job.job_id, {
     headers: { authorization: "Bearer " + env.AXIOM_CLOUD_API_TOKEN },
   });
   assert.equal(lookup.status, 200);
-  assert.equal(calls[2].params.tenant_id, env.AXIOM_CLOUD_TENANT_ID);
+  const lookupCall = calls.find(call => call.method === "job.get");
+  assert.equal(lookupCall.params.tenant_id, env.AXIOM_CLOUD_TENANT_ID);
 });
 
 test("cloud API rejects disallowed browser origins and mismatched idempotency headers", async t => {
