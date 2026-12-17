@@ -39,7 +39,7 @@ The axiom-cloud-coordinator binary exposes a bounded JSON-RPC stdio protocol. AP
 - worker-host/cloud-worker-server.cjs runs a single bounded claim/execute loop. It uses 30-second leases, 10-second heartbeats, the existing remote Git workspace provisioner and OpenCode runner, and records sealed patch/manifest artifacts on the worker's attached persistent disk.
 - Git and model HTTP traffic are routed through Axiom's existing hostname-aware network policy proxy. It checks exact allowlisted host/port policy, DNS results and TLS SNI. This is an application-layer proxy; it does not by itself prevent a malicious child process from bypassing proxy environment variables with direct sockets.
 
-The cloud worker deliberately fails closed unless an operator supplies a Linux sandbox executor at AXIOM_CLOUD_SANDBOX_EXECUTOR and the expected AXIOM_CLOUD_SANDBOX_PROFILE. No bundled, verified OpenCode OS-sandbox adapter or container-level direct-egress enforcement is claimed yet. Do not enable unattended execution until that wrapper and its egress restrictions are independently validated.
+The cloud worker deliberately fails closed unless an operator supplies a Linux sandbox executor at AXIOM_CLOUD_SANDBOX_EXECUTOR, pins its SHA-256 with AXIOM_CLOUD_SANDBOX_EXECUTOR_SHA256, sets the expected AXIOM_CLOUD_SANDBOX_PROFILE and explicitly attests AXIOM_CLOUD_DIRECT_EGRESS_GUARD=verified. These are deployment gates, not automatic proof. No bundled, verified OpenCode OS-sandbox adapter or container-level direct-egress enforcement is claimed yet. Do not enable unattended execution until that wrapper and its egress restrictions are independently validated.
 
 ## Render resource profile
 
