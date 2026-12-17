@@ -129,7 +129,7 @@ function buildContract(input, env, allowedHosts, now = Date.now) {
     },
     max_attempts: 3,
     criteria: [
-      { id: "artifact-integrity", kind: "artifact_integrity", configuration: {}, required: true },
+      { id: "artifact-integrity", kind: "artifact_integrity", config: {}, required: true },
     ],
     commit_mode: "human_approval",
     target: repositoryUrl,
