@@ -56,9 +56,10 @@ function parseAllowedHosts(env) {
     }
   }
   const omniRoute = env.OMNIROUTE_BASE_URL;
+  if (typeof omniRoute !== "string" || !omniRoute.trim()) throw new Error("OMNIROUTE_BASE_URL is required for cloud model execution.");
   if (omniRoute) {
     const url = new URL(omniRoute);
-    if (url.protocol !== "https:" || url.username || url.password) throw new Error("OMNIROUTE_BASE_URL must be HTTPS without embedded credentials.");
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) throw new Error("OMNIROUTE_BASE_URL must be HTTPS without embedded credentials, query strings or fragments.");
     hosts.add(url.hostname.toLowerCase());
   }
   return [...hosts].sort();
