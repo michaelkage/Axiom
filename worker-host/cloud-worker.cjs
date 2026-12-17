@@ -61,7 +61,8 @@ function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = nul
   const branch = contract.labels?.branch;
   if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 131072 ||
       typeof branch !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(branch) ||
-      branch.includes("..") || branch.endsWith("/") || branch.endsWith(".lock")) {
+      branch === "@" || branch.includes("..") || branch.endsWith("/") || branch.endsWith(".lock") || branch.includes("@{") ||
+      branch.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock"))) {
     throw new Error("Claimed job has an invalid prompt or branch.");
   }
   let repository;
