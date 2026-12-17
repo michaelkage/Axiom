@@ -465,6 +465,91 @@ impl PostgresCoordinator {
         Ok(())
     }
 
+    /// Returns a bounded, tenant-scoped page from the signed event ledger.
+    /// The entire chain is verified in one repeatable-read snapshot before any
+    /// event is exposed, so clients never receive an unverified progress record.
+    pub fn list_events(
+        &self,
+        tenant_id: &str,
+        job_id: Uuid,
+        after_sequence: u64,
+        limit: usize,
+    ) -> RuntimeResult<Vec<LedgerEvent>> {
+        if tenant_id.is_empty() || tenant_id.len() > 128 || !(1..=100).contains(&limit) {
+            return Err(RuntimeError::InvalidContract("invalid event query scope or page size".into()));
+        }
+        let after = i64::try_from(after_sequence)
+            .map_err(|_| RuntimeError::InvalidContract("event cursor is out of range".into()))?;
+        let mut client = self.client.lock()
+            .map_err(|_| RuntimeError::Integrity("PostgreSQL coordinator mutex poisoned".into()))?;
+        let mut transaction = client.build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .start()?;
+        let job = transaction.query_opt(
+            "SELECT contract_hash,sequence FROM axiom_jobs WHERE job_id=$1 AND tenant_id=$2",
+            &[&job_id,&tenant_id],
+        )?.ok_or(RuntimeError::JobNotFound)?;
+        let expected_contract: String = job.get::<_,String>(0).trim().to_owned();
+        let recorded_sequence: i64 = job.get(1);
+        let rows = transaction.query(
+            "SELECT event_id,sequence,event_type,actor,contract_hash,previous_hash,payload_digest,\
+                    encode(payload_bytes,'hex'),event_hash,encode(signature,'hex'),\
+                    (extract(epoch FROM occurred_at)*1000)::bigint \
+             FROM axiom_job_events WHERE job_id=$1 ORDER BY sequence ASC",
+            &[&job_id],
+        )?;
+        if rows.len() > 4096 {
+            return Err(RuntimeError::Integrity("job event ledger exceeds the verification safety limit".into()));
+        }
+        let mut expected_sequence = 1_i64;
+        let mut previous: Option<String> = None;
+        let mut page = Vec::with_capacity(limit);
+        for row in rows {
+            let event_id: Uuid = row.get(0);
+            let sequence: i64 = row.get(1);
+            let event_type: String = row.get(2);
+            let actor: String = row.get(3);
+            let contract_hash: String = row.get::<_,String>(4).trim().to_owned();
+            let previous_hash: Option<String> = row.get::<_,Option<String>>(5)
+                .map(|value| value.trim().to_owned());
+            let payload_digest: String = row.get::<_,String>(6).trim().to_owned();
+            let payload_hex: String = row.get(7);
+            let event_hash: String = row.get::<_,String>(8).trim().to_owned();
+            let signature: String = row.get(9);
+            let occurred_at_ms: i64 = row.get(10);
+            if sequence != expected_sequence || contract_hash != expected_contract || previous_hash != previous {
+                return Err(RuntimeError::Integrity("PostgreSQL event sequence or predecessor mismatch".into()));
+            }
+            let event = LedgerEvent {
+                event_id: event_id.to_string(),
+                job_id: job_id.to_string(),
+                sequence: u64::try_from(sequence)
+                    .map_err(|_| RuntimeError::Integrity("negative ledger sequence".into()))?,
+                event_type,
+                occurred_at_ms,
+                actor,
+                contract_hash,
+                previous_hash: previous_hash.clone(),
+                payload_digest,
+                payload_hex,
+                event_hash: event_hash.clone(),
+                signature,
+            };
+            verify_event(&self.signing_key,&event)?;
+            if sequence > after && page.len() < limit {
+                page.push(event);
+            }
+            previous = Some(event_hash);
+            expected_sequence = expected_sequence.checked_add(1)
+                .ok_or_else(|| RuntimeError::Integrity("ledger sequence exhausted".into()))?;
+        }
+        if expected_sequence - 1 != recorded_sequence {
+            return Err(RuntimeError::Integrity("job sequence does not match the durable event ledger".into()));
+        }
+        transaction.commit()?;
+        Ok(page)
+    }
+
     /// Claims at most one job. Worker identity is supplied by the trusted
     /// worker process, never forwarded from an untrusted API request.
     pub fn claim_next(&self, worker_id: &str, lease_ttl_ms: u64) -> RuntimeResult<Option<CloudClaim>> {
