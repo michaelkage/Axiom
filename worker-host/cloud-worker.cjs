@@ -147,7 +147,32 @@ async function syncDirectory(directory) {
   finally { await handle.close(); }
 }
 
-async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, gitHome) {
+async function restoreTrustedGitConfig(workspacePath, originalConfig) {
+  const gitDirectory = path.join(workspacePath, ".git");
+  const gitStat = await fs.lstat(gitDirectory);
+  if (!gitStat.isDirectory() || gitStat.isSymbolicLink()) throw new Error("Workspace Git metadata directory was replaced.");
+  const realGitDirectory = await fs.realpath(gitDirectory);
+  if (realGitDirectory !== gitDirectory) throw new Error("Workspace Git metadata directory traverses a symbolic link.");
+  if (!Buffer.isBuffer(originalConfig) || originalConfig.length > 64 * 1024) throw new Error("Trusted Git configuration snapshot is invalid.");
+  const destination = path.join(gitDirectory, "config");
+  const temporary = path.join(gitDirectory, ".axiom-config-" + crypto.randomUUID());
+  const handle = await fs.open(temporary, "wx", 0o600);
+  try {
+    await handle.writeFile(originalConfig);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await fs.rename(temporary, destination);
+    await syncDirectory(gitDirectory);
+  } catch (error) {
+    await fs.unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, gitHome, originalGitConfig) {
   const patchRoot = path.join(root, "artifacts", claim.job_id, claim.attempt_id);
   await fs.mkdir(patchRoot, { recursive: true, mode: 0o700 });
   await git(workspacePath, ["add", "--all", "--"], undefined, gitHome);
@@ -346,6 +371,9 @@ function createCloudWorker(options = {}) {
         env: gitEnvironment(gitHome, proxyEnvironment),
       });
       const baseCommit = await git(workspace.workspacePath, ["rev-parse", "HEAD"], controller.signal, gitHome);
+      const gitConfigPath = path.join(workspace.workspacePath, ".git", "config");
+      const originalGitConfig = await fs.readFile(gitConfigPath);
+      if (originalGitConfig.length > 64 * 1024) throw new Error("Cloned repository Git configuration exceeds the safety limit.");
       provisioningRef.value = false;
       await coordinator.call("worker.heartbeat", {
         lease: leaseRef.value,
@@ -403,7 +431,7 @@ function createCloudWorker(options = {}) {
       if (controller.signal.aborted || lostRef.value) throw Object.assign(new Error("Worker execution was interrupted."), { name: "AbortError" });
 
       executionResult = execution;
-      const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution, gitHome);
+      const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution, gitHome, originalGitConfig);
       sealedResult = sealed;
       checkpointUriRef.value = sealed.manifestUri;
       await coordinator.call("worker.heartbeat", {
