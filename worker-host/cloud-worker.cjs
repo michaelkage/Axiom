@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 const LEASE_TTL_MS = 30_000;
 const HEARTBEAT_MS = 10_000;
 const MAX_PATCH_BYTES = 8 * 1024 * 1024;
-const GIT_ENV_ALLOWLIST = ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SSH_AUTH_SOCK"];
+const GIT_ENV_ALLOWLIST = ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL"];
 
 function redact(value) {
   return String(value || "")
@@ -105,16 +105,13 @@ function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = nul
   };
 }
 
-async function git(directory, args, signal) {
+async function git(directory, args, signal, gitHome) {
   const result = await execFileAsync("git", ["-C", directory, ...args], {
     timeout: 120_000,
     signal,
     maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
-    env: Object.fromEntries(GIT_ENV_ALLOWLIST
-      .filter(key => typeof process.env[key] === "string")
-      .map(key => [key, process.env[key]])
-      .concat([["GIT_TERMINAL_PROMPT", "0"], ["GCM_INTERACTIVE", "Never"]])),
+    env: gitEnvironment(gitHome),
   });
   return result.stdout.trim();
 }
@@ -135,13 +132,13 @@ async function syncDirectory(directory) {
   finally { await handle.close(); }
 }
 
-async function sealWorkspace(root, claim, workspacePath, baseCommit, execution) {
+async function sealWorkspace(root, claim, workspacePath, baseCommit, execution, gitHome) {
   const patchRoot = path.join(root, "artifacts", claim.job_id, claim.attempt_id);
   await fs.mkdir(patchRoot, { recursive: true, mode: 0o700 });
-  await git(workspacePath, ["add", "--all", "--"], undefined);
+  await git(workspacePath, ["add", "--all", "--"], undefined, gitHome);
   const namesBuffer = await execFileAsync("git", ["-C", workspacePath, "diff", "--cached", "--name-only", "-z", baseCommit, "--"], {
     encoding: "buffer", maxBuffer: 2 * 1024 * 1024, windowsHide: true,
-    env: Object.fromEntries(GIT_ENV_ALLOWLIST.filter(key => typeof process.env[key] === "string").map(key => [key, process.env[key]])),
+    env: gitEnvironment(gitHome),
   });
   const changedPaths = namesBuffer.stdout.toString("utf8").split("\0").filter(Boolean);
   const sensitive = changedPaths.filter(value =>
@@ -150,7 +147,7 @@ async function sealWorkspace(root, claim, workspacePath, baseCommit, execution) 
   if (sensitive.length) throw new Error("Patch sealing blocked secret-like paths: " + sensitive.slice(0, 5).join(", "));
   const diff = await execFileAsync("git", ["-C", workspacePath, "diff", "--cached", "--binary", "--no-ext-diff", baseCommit, "--"], {
     encoding: "buffer", maxBuffer: MAX_PATCH_BYTES + 1, windowsHide: true,
-    env: Object.fromEntries(GIT_ENV_ALLOWLIST.filter(key => typeof process.env[key] === "string").map(key => [key, process.env[key]])),
+    env: gitEnvironment(gitHome),
   });
   const patch = diff.stdout;
   if (patch.length > MAX_PATCH_BYTES) throw new Error("Patch exceeds the 8 MiB artifact limit.");
