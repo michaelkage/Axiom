@@ -59,7 +59,7 @@ function parseAllowedHosts(env) {
   if (typeof omniRoute !== "string" || !omniRoute.trim()) throw new Error("OMNIROUTE_BASE_URL is required for cloud model execution.");
   if (omniRoute) {
     const url = new URL(omniRoute);
-    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || (url.port && url.port !== "443")) throw new Error("OMNIROUTE_BASE_URL must use HTTPS port 443 without embedded credentials, query strings or fragments.");
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || (url.port && url.port !== "443") || !url.pathname.replace(/\\/+$/, "").endsWith("/v1")) throw new Error("OMNIROUTE_BASE_URL must use an HTTPS /v1 base URL on port 443 without embedded credentials, query strings or fragments.");
     hosts.add(url.hostname.toLowerCase());
   }
   if (hosts.size < 2 || hosts.size > 64) throw new Error("AXIOM_CLOUD_ALLOWED_NETWORK_HOSTS must resolve to 2..64 exact hostnames.");
