@@ -11,8 +11,9 @@ function boundedInteger(value, fallback, min, max, label) {
 function delay(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-    const timer = setTimeout(resolve, ms);
+    let timer;
     const abort = () => { clearTimeout(timer); reject(Object.assign(new Error("Aborted"), { name: "AbortError" })); };
+    timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, ms);
     signal?.addEventListener("abort", abort, { once: true });
   });
 }
