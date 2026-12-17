@@ -74,6 +74,60 @@ test("S3 artifact retries reject a conflicting object", async () => {
   await assert.rejects(store.put("axiom/job/attempt/manifest.json", bytes), /conflicts/);
 });
 
+
+test("S3 artifact downloads verify bucket, size, metadata and content digest", async () => {
+  const bytes = Buffer.from("verified artifact bytes");
+  const digest = sha256(bytes);
+  const calls = [];
+  const store = createS3ArtifactStore({
+    endpoint: "https://objects.example.invalid",
+    bucket: "axiom-artifacts",
+    accessKeyId: "test-access",
+    secretAccessKey: "test-secret",
+    fetch: async (url, options) => {
+      calls.push({ url: String(url), ...options });
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: name => ({
+          "content-length": String(bytes.length),
+          "x-amz-meta-sha256": digest,
+          "content-type": "application/json",
+        })[name.toLowerCase()] || null },
+        arrayBuffer: async () => bytes,
+      };
+    },
+  });
+  const result = await store.get("s3://axiom-artifacts/axiom/job/attempt/manifest.json", digest, 1024);
+  assert.equal(result.digest, digest);
+  assert.equal(result.sizeBytes, bytes.length);
+  assert.equal(result.contentType, "application/json");
+  assert.deepEqual(result.bytes, bytes);
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].headers.host, undefined);
+  await assert.rejects(store.get("s3://other-bucket/axiom/job/file", digest), /configured bucket/);
+});
+
+test("S3 artifact downloads reject digest tampering and oversized objects", async () => {
+  const bytes = Buffer.from("tampered");
+  const digest = sha256(Buffer.from("expected"));
+  const store = createS3ArtifactStore({
+    endpoint: "https://objects.example.invalid",
+    bucket: "axiom-artifacts",
+    accessKeyId: "test-access",
+    secretAccessKey: "test-secret",
+    fetch: async () => ({
+      status: 200,
+      ok: true,
+      headers: { get: name => name.toLowerCase() === "content-length" ? String(bytes.length) :
+        name.toLowerCase() === "x-amz-meta-sha256" ? digest : null },
+      arrayBuffer: async () => bytes,
+    }),
+  });
+  await assert.rejects(store.get("s3://axiom-artifacts/axiom/job/file", digest), /integrity check/);
+  await assert.rejects(store.get("s3://axiom-artifacts/axiom/job/file", digest, 2), /download limit/);
+});
+
 test("artifact storage rejects unsafe keys and insecure endpoints", () => {
   for (const key of ["../secret", "/absolute", "a//b", "a/./b", "a/../b", "a\\b"]) {
     assert.throws(() => validateKey(key));
