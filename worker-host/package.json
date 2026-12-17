@@ -6,8 +6,9 @@
   "main": "host.cjs",
   "scripts": {
     "start": "node server.cjs",
-    "test": "node --test host.test.cjs neon-store.test.cjs neon-store.integration.test.cjs",
-    "test:integration": "node --test neon-store.integration.test.cjs"
+    "test": "node --test host.test.cjs neon-store.test.cjs neon-store.integration.test.cjs cloud-worker.test.cjs",
+    "test:integration": "node --test neon-store.integration.test.cjs",
+    "start:cloud": "node cloud-worker-server.cjs"
   },
   "engines": {
     "node": ">=20"
