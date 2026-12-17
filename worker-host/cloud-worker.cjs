@@ -222,6 +222,7 @@ function createCloudWorker(options = {}) {
   let stopping = false;
   let activeController = null;
   let activePromise = null;
+  let wakePoll = null;
 
   async function heartbeatLoop(controller, leaseRef, workspaceUriRef, checkpointUriRef, provisioningRef, lostRef) {
     let busy = false;
@@ -443,7 +444,10 @@ function createCloudWorker(options = {}) {
         }
         if (stopping) break;
         const jitter = Math.floor(Math.random() * Math.max(250, pollMs / 3));
-        await new Promise(resolve => setTimeout(resolve, pollMs + jitter));
+        await new Promise(resolve => {
+          const timer = setTimeout(() => { wakePoll = null; resolve(); }, pollMs + jitter);
+          wakePoll = () => { clearTimeout(timer); wakePoll = null; resolve(); };
+        });
       }
     })();
     return { workerId, workspaceRoot };
@@ -451,6 +455,7 @@ function createCloudWorker(options = {}) {
 
   async function stop() {
     stopping = true;
+    wakePoll?.();
     activeController?.abort();
     if (activePromise) await activePromise;
     activePromise = null;
