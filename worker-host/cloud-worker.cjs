@@ -37,13 +37,16 @@ function validateWorkspaceRoot(env) {
   return resolved;
 }
 
-function validateClaim(claim, requiredGatewayHost = null) {
+function validateClaim(claim, requiredGatewayHost = null, requiredWorkerId = null) {
   const contract = claim?.contract;
   if (!claim || !contract || !claim.lease || !claim.job_id || !claim.attempt_id) {
     throw new Error("Coordinator returned an incomplete worker claim.");
   }
   if (contract.job_id !== claim.job_id || contract.schema_version !== 1 ||
       claim.lease.job_id !== claim.job_id || claim.lease.attempt_id !== claim.attempt_id ||
+      typeof claim.lease.lease_id !== "string" || !claim.lease.lease_id ||
+      !Number.isSafeInteger(claim.lease.fencing_token) || claim.lease.fencing_token < 1 ||
+      (requiredWorkerId && claim.lease.worker_id !== requiredWorkerId) ||
       !Number.isInteger(claim.attempt_number) || claim.attempt_number < 1 ||
       contract.isolation?.allow_production_writes !== false ||
       contract.isolation?.filesystem !== "git_worktree" || contract.commit_mode !== "human_approval" ||
@@ -221,7 +224,7 @@ function createCloudWorker(options = {}) {
   }
 
   async function processClaim(claim) {
-    const task = validateClaim(claim, gateway.hostname);
+    const task = validateClaim(claim, gateway.hostname, workerId);
     const controller = new AbortController();
     activeController = controller;
     const leaseRef = { value: claim.lease };
