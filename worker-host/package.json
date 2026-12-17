@@ -1,1 +1,17 @@
-{"name":"axiom-worker-host","version":"0.1.0","private":true,"description":"Authenticated remote execution host for Axiom workers","main":"host.cjs","scripts":{"start":"node server.cjs","test":"node --test host.test.cjs cloud-api.test.cjs cloud-worker.test.cjs cloud-model-proxy.test.cjs","start:cloud-api":"node cloud-api-server.cjs","start:cloud-worker":"node cloud-worker-server.cjs","build:cloud-coordinator":"cargo build --release --manifest-path ../runtime-rs/Cargo.toml --bin axiom-cloud-coordinator"},"engines":{"node":">=20"}}
+{
+  "name": "axiom-worker-host",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Authenticated remote execution host for Axiom workers",
+  "main": "host.cjs",
+  "scripts": {
+    "start": "node server.cjs",
+    "test": "node --test host.test.cjs cloud-api.test.cjs cloud-worker.test.cjs cloud-model-proxy.test.cjs s3-artifact-store.test.cjs",
+    "start:cloud-api": "node cloud-api-server.cjs",
+    "start:cloud-worker": "node cloud-worker-server.cjs",
+    "build:cloud-coordinator": "cargo build --release --manifest-path ../runtime-rs/Cargo.toml --bin axiom-cloud-coordinator"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
