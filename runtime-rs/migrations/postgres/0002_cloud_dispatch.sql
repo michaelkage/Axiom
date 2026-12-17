@@ -25,21 +25,30 @@ SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $$
 DECLARE
  v_job_id UUID; v_attempt_id UUID; v_contract JSONB; v_contract_hash CHAR(64);
  v_attempt_number INTEGER; v_lease_id UUID; v_fencing_token BIGINT; v_lease_expires_at TIMESTAMPTZ;
+ v_existing_lease RECORD; v_stale_attempt RECORD;
 BEGIN
  IF p_worker_id IS NULL OR length(p_worker_id) NOT BETWEEN 1 AND 128 OR p_lease_ttl_ms IS NULL OR p_lease_ttl_ms NOT BETWEEN 1000 AND 300000 THEN
   RAISE EXCEPTION 'invalid worker claim request';
  END IF;
- WITH expired_attempts AS (
-  SELECT attempt.attempt_id
+ FOR v_stale_attempt IN
+  SELECT attempt.job_id,attempt.attempt_id,attempt.lease_id,attempt.fencing_token
   FROM axiom_job_attempts AS attempt
-  JOIN axiom_worker_leases AS lease ON lease.job_id=attempt.job_id
-   AND lease.attempt_id=attempt.attempt_id AND lease.lease_id=attempt.lease_id
-   AND lease.fencing_token=attempt.fencing_token
-  WHERE lease.expires_at<=clock_timestamp() AND attempt.finished_at IS NULL
-  FOR UPDATE OF lease, attempt SKIP LOCKED
- )
- UPDATE axiom_job_attempts AS attempt SET status='INTERRUPTED', finished_at=clock_timestamp(), heartbeat_at=clock_timestamp()
- FROM expired_attempts AS expired WHERE attempt.attempt_id=expired.attempt_id;
+  WHERE attempt.worker_id=p_worker_id AND attempt.finished_at IS NULL
+ LOOP
+  PERFORM 1 FROM axiom_jobs AS job WHERE job.job_id=v_stale_attempt.job_id FOR UPDATE;
+  SELECT lease.* INTO v_existing_lease FROM axiom_worker_leases AS lease
+  WHERE lease.job_id=v_stale_attempt.job_id FOR UPDATE;
+  IF NOT FOUND
+  OR v_existing_lease.attempt_id IS DISTINCT FROM v_stale_attempt.attempt_id
+  OR v_existing_lease.lease_id IS DISTINCT FROM v_stale_attempt.lease_id
+  OR v_existing_lease.fencing_token IS DISTINCT FROM v_stale_attempt.fencing_token
+  OR v_existing_lease.expires_at<=clock_timestamp() THEN
+   UPDATE axiom_job_attempts SET status='INTERRUPTED',finished_at=clock_timestamp(),heartbeat_at=clock_timestamp()
+   WHERE attempt_id=v_stale_attempt.attempt_id AND finished_at IS NULL;
+  ELSE
+   RAISE EXCEPTION 'worker already owns an active attempt';
+  END IF;
+ END LOOP;
  IF EXISTS (SELECT 1 FROM axiom_job_attempts AS active_attempt WHERE active_attempt.worker_id=p_worker_id AND active_attempt.finished_at IS NULL) THEN
   RAISE EXCEPTION 'worker already owns an active attempt';
  END IF;
@@ -51,6 +60,10 @@ BEGIN
  ORDER BY jobs.created_at ASC, jobs.job_id ASC
  FOR UPDATE OF jobs SKIP LOCKED LIMIT 1;
  IF NOT FOUND THEN RETURN; END IF;
+ SELECT lease.* INTO v_existing_lease FROM axiom_worker_leases AS lease
+ WHERE lease.job_id=v_job_id FOR UPDATE;
+ IF FOUND AND v_existing_lease.expires_at>clock_timestamp() THEN RETURN; END IF;
+
  SELECT COALESCE(MAX(attempts.attempt_number),0)+1 INTO v_attempt_number FROM axiom_job_attempts AS attempts WHERE attempts.job_id=v_job_id;
  v_attempt_id := gen_random_uuid(); v_lease_id := gen_random_uuid();
  SELECT lease.fencing_token, lease.expires_at INTO v_fencing_token, v_lease_expires_at
