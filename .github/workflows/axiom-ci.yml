@@ -61,6 +61,10 @@ jobs:
       - name: Run desktop host tests
         run: pnpm run test:desktop
 
+      - name: Install and test remote Worker Host
+        working-directory: worker-host
+        run: npm install --no-audit --no-fund && npm test
+
       - name: Install bundled runtime for end-to-end tests
         working-directory: desktop
         run: npm install --no-audit --no-fund
