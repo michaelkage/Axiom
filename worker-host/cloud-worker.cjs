@@ -65,7 +65,12 @@ function validateClaim(claim) {
       contract.budget.max_wall_time_ms < 1_000 ||
       contract.budget.max_wall_time_ms > 3_600_000 ||
       contract.budget.max_concurrent_children !== 1 ||
-      contract.budget.max_memory_bytes > 536_870_912) {
+      !Number.isSafeInteger(contract.budget.max_memory_bytes) || contract.budget.max_memory_bytes < 1 ||
+      contract.budget.max_memory_bytes > 536_870_912 ||
+      !Number.isSafeInteger(contract.budget.max_processes) || contract.budget.max_processes < 1 || contract.budget.max_processes > 16 ||
+      !Number.isSafeInteger(contract.budget.max_tokens) || contract.budget.max_tokens < 1 || contract.budget.max_tokens > 120_000 ||
+      !Number.isSafeInteger(contract.budget.max_storage_bytes) || contract.budget.max_storage_bytes < 1 || contract.budget.max_storage_bytes > 1_073_741_824 ||
+      !Number.isSafeInteger(contract.budget.max_network_bytes) || contract.budget.max_network_bytes < 1 || contract.budget.max_network_bytes > 104_857_600) {
     throw new Error("Claimed job exceeds the configured worker resource envelope.");
   }
   return {
@@ -211,6 +216,8 @@ function createCloudWorker(options = {}) {
     const provisioningRef = { value: true };
     const lostRef = { value: false };
     let lifecycle = "ADMITTED";
+    let sealedResult = null;
+    let executionResult = null;
     let workspacePath = null;
     let stopHeartbeat = () => {};
     const heartbeatDeadline = setTimeout(() => controller.abort(), task.wallTimeMs);
@@ -280,7 +287,12 @@ function createCloudWorker(options = {}) {
       }, workspace.workspacePath, onLog, controller.signal);
       if (controller.signal.aborted || lostRef.value) throw Object.assign(new Error("Worker execution was interrupted."), { name: "AbortError" });
 
+      if (!Array.isArray(claim.contract.isolation?.network?.allowlist) || !claim.contract.isolation.network.allowlist.includes(gateway.hostname.toLowerCase())) {
+        throw new Error("OmniRoute host is not present in the job network allowlist.");
+      }
+      executionResult = execution;
       const sealed = await sealWorkspace(workspaceRoot, claim, workspace.workspacePath, baseCommit, execution);
+      sealedResult = sealed;
       checkpointUriRef.value = sealed.manifestUri;
       await coordinator.call("worker.heartbeat", {
         lease: leaseRef.value,
@@ -306,7 +318,20 @@ function createCloudWorker(options = {}) {
       });
       onLog("Execution attempt sealed. Independent verification is still pending.");
     } catch (error) {
-      if (lostRef.value || controller.signal.aborted || stopping || error?.name === "AbortError") {
+      if (lifecycle === "OUTPUT_SEALED" && sealedResult && executionResult && !lostRef.value && !stopping) {
+        try {
+          await coordinator.call("worker.result", {
+            lease: leaseRef.value,
+            status: "EXECUTION_SUCCEEDED",
+            exit_code: executionResult.exitCode,
+            summary: redact(executionResult.summary),
+            checkpoint_uri: sealedResult.manifestUri,
+          });
+          onLog("Sealed execution result was durably recorded after a transient response failure.");
+        } catch {
+          onLog("Output is sealed, but result acknowledgement is uncertain; verifier reconciliation must inspect the durable attempt.");
+        }
+      } else if (lostRef.value || controller.signal.aborted || stopping || error?.name === "AbortError") {
         onLog("Attempt interrupted; durable lease recovery will handle the unfinished attempt.");
       } else {
         onLog("Execution attempt failed: " + redact(error?.message || error));
