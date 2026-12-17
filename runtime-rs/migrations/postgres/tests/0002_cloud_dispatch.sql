@@ -2,12 +2,14 @@
 BEGIN;
 DO $$
 DECLARE
- v_job_a UUID:=gen_random_uuid(); v_job_b UUID:=gen_random_uuid();
- v_a RECORD; v_b RECORD; v_expiry TIMESTAMPTZ; v_lease_a UUID; v_lease_b UUID;
+ v_job_a UUID:=gen_random_uuid(); v_job_b UUID:=gen_random_uuid(); v_job_c UUID:=gen_random_uuid();
+ v_a RECORD; v_b RECORD; v_c1 RECORD; v_c2 RECORD; v_expiry TIMESTAMPTZ;
+ v_lease_a UUID; v_lease_b UUID; v_lease_c UUID;
 BEGIN
  INSERT INTO axiom_jobs(job_id,tenant_id,idempotency_key,contract_json,contract_hash,state) VALUES
  (v_job_a,'cloud-dispatch-test','dispatch-a','{"description":"job a"}',repeat('a',64),'ADMITTED'),
- (v_job_b,'cloud-dispatch-test','dispatch-b','{"description":"job b"}',repeat('b',64),'ADMITTED');
+ (v_job_b,'cloud-dispatch-test','dispatch-b','{"description":"job b"}',repeat('b',64),'ADMITTED'),
+ (v_job_c,'cloud-dispatch-test','dispatch-c','{"description":"job c"}',repeat('c',64),'ADMITTED');
  SELECT * INTO v_a FROM axiom_claim_next_job('worker-test-a',30000);
  IF v_a.claimed_job_id IS NULL THEN RAISE EXCEPTION 'first worker did not claim an admitted job'; END IF;
  SELECT * INTO v_b FROM axiom_claim_next_job('worker-test-b',30000);
@@ -29,6 +31,18 @@ BEGIN
  IF NOT EXISTS(SELECT 1 FROM axiom_job_attempts WHERE attempt_id=v_a.attempt_id AND status='EXECUTION_SUCCEEDED'
  AND finished_at IS NOT NULL AND checkpoint_uri='s3://axiom-test/checkpoints/a-final') THEN
   RAISE EXCEPTION 'attempt result was not durably recorded';
+ END IF;
+ SELECT * INTO v_c1 FROM axiom_claim_next_job('worker-test-c',1000);
+ IF v_c1.claimed_job_id IS NULL THEN RAISE EXCEPTION 'third worker did not claim the remaining job'; END IF;
+ PERFORM pg_sleep(1.1);
+ SELECT * INTO v_c2 FROM axiom_claim_next_job('worker-test-d',30000);
+ IF v_c2.claimed_job_id IS DISTINCT FROM v_c1.claimed_job_id OR v_c2.attempt_number<>2
+ OR v_c2.fencing_token<=v_c1.fencing_token THEN
+  RAISE EXCEPTION 'expired attempt was not safely recovered with a higher fencing token';
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM axiom_job_attempts WHERE attempt_id=v_c1.attempt_id
+ AND status='INTERRUPTED' AND finished_at IS NOT NULL) THEN
+  RAISE EXCEPTION 'expired attempt was not retained as interrupted';
  END IF;
  BEGIN
   PERFORM axiom_record_attempt_result(v_a.claimed_job_id,v_a.attempt_id,v_lease_a,'worker-test-a',v_a.fencing_token,
