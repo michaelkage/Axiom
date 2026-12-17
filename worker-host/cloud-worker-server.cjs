@@ -13,6 +13,12 @@ async function main() {
   if (typeof handleJob !== "function") throw new TypeError("AXIOM_JOB_HANDLER_MODULE must export a function or { handleJob }.");
 
   const pool = createNeonPoolFromEnvironment();
+  await pool.query("SELECT 1");
+  const schema = await pool.query("SELECT to_regclass('axiom_cloud.jobs') AS jobs_table");
+  if (!schema.rows[0]?.jobs_table) {
+    await pool.end();
+    throw new Error("Axiom cloud execution schema is missing. Apply cloud/migrations/0001_execution_ledger.sql before starting workers.");
+  }
   const store = createNeonExecutionStore({ pool, ownsPool: true });
   const worker = createCloudWorker({
     store,
