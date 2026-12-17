@@ -72,8 +72,11 @@ impl PostgresCoordinator {
         }
 
         let mut config = Config::from_str(database_url)
-            .map_err(|error| RuntimeError::Integrity(format!("invalid PostgreSQL connection configuration: {error}")))?;
+            .map_err(|_| RuntimeError::Integrity("invalid PostgreSQL connection configuration".into()))?;
         config.ssl_mode(SslMode::Require);
+        config.connect_timeout(Duration::from_secs(10));
+        config.application_name("axiom-runtime");
+        config.options("-c statement_timeout=15000 -c lock_timeout=5000");
         let tls = TlsConnector::builder()
             .build()
             .map_err(|error| RuntimeError::Integrity(format!("could not initialize PostgreSQL TLS: {error}")))?;
