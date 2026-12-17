@@ -36,7 +36,7 @@ The axiom-cloud-coordinator binary exposes a bounded JSON-RPC stdio protocol. AP
 ### Node cloud services
 
 - worker-host/cloud-api-server.cjs exposes authenticated POST /v1/jobs, GET /v1/jobs/:id and unauthenticated /health. Tenant identity is configured server-side, never accepted from the request. It validates HTTPS repository targets against exact configured hosts, limits request size and rate, and applies bounded job budgets before admission.
-- worker-host/cloud-worker-server.cjs runs a single bounded claim/execute loop. It uses 30-second leases, 10-second heartbeats, the existing remote Git workspace provisioner and OpenCode runner, and records sealed patch/manifest artifacts on the worker's attached persistent disk.
+- worker-host/cloud-worker-server.cjs runs a single bounded claim/execute loop. It uses 30-second leases, 10-second heartbeats, the existing remote Git workspace provisioner and OpenCode runner, and records sealed patch/manifest artifacts on the worker's attached persistent disk. The API service runs a bounded five-second reconciler that detects failed or expired attempts, marks crashed attempts INTERRUPTED, and moves eligible jobs through RETRY_WAIT back to ADMITTED; exhausted jobs are quarantined and expired jobs become EXPIRED.
 - Git and model HTTP traffic are routed through Axiom's existing hostname-aware network policy proxy. It checks exact allowlisted host/port policy, DNS results and TLS SNI. This is an application-layer proxy; it does not by itself prevent a malicious child process from bypassing proxy environment variables with direct sockets.
 
 The cloud worker deliberately fails closed unless an operator supplies a Linux sandbox executor at AXIOM_CLOUD_SANDBOX_EXECUTOR, pins its SHA-256 with AXIOM_CLOUD_SANDBOX_EXECUTOR_SHA256, sets the expected AXIOM_CLOUD_SANDBOX_PROFILE and explicitly attests AXIOM_CLOUD_DIRECT_EGRESS_GUARD=verified. These are deployment gates, not automatic proof. No bundled, verified OpenCode OS-sandbox adapter or container-level direct-egress enforcement is claimed yet. Do not enable unattended execution until that wrapper and its egress restrictions are independently validated.
@@ -58,7 +58,7 @@ Keep the API stateless and the worker single-concurrency. Do not add an in-memor
 - Workers cannot read tenant tables directly, append arbitrary ledger events, self-verify, approve, commit, push or deploy.
 - Repository targets are HTTPS-only and exact-host allowlisted. The worker revalidates the immutable contract before cloning.
 - Model and Git HTTP traffic uses the policy proxy. Direct egress is not yet OS-enforced; a verified sandbox/egress wrapper is a deployment blocker.
-- No reviewer/coder loop, proof verifier, approval UI, event replay/SSE, cancellation API, artifact download API, automatic retry scheduler, production promotion, shared object storage or cross-device workspace restoration is complete.
+- No reviewer/coder loop, proof verifier, approval UI, event replay/SSE, cancellation API, artifact download API, production promotion, shared object storage or cross-device workspace restoration is complete.
 - Logs and summaries are bounded and redacted. Secrets must not be put into events, manifests, workspace paths or model prompts.
 
 ## Validation and rollout
