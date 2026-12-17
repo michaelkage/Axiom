@@ -36,7 +36,7 @@ function createOmniRouteModelProxy(options = {}) {
   const upstreamHost = upstream.hostname.toLowerCase();
   const upstreamPath = upstream.pathname.replace(/\/+$/, "");
   const token = crypto.randomBytes(32).toString("base64url");
-  const agent = new https.Agent({ keepAlive: true, maxSockets: 4, maxFreeSockets: 2, timeout: 120_000 });
+  const agent = new https.Agent({ keepAlive: true, maxSockets: 4, maxFreeSockets: 2 });
   const sockets = new Set();
   let server = null;
 
