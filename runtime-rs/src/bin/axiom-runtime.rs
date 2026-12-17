@@ -5,7 +5,6 @@ use std::{
     env,
     io::{self, BufRead, Write},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -33,12 +32,6 @@ struct GetParams {
     job_id: Uuid,
 }
 
-fn now_ms() -> Result<i64, &'static str> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is before the Unix epoch")?;
-    i64::try_from(elapsed.as_millis()).map_err(|_| "system clock value is out of range")
-}
 
 fn write_response<W: Write>(writer: &mut W, id: Value, result: Result<Value, (i64, &'static str)>) -> io::Result<()> {
     let response = match result {
