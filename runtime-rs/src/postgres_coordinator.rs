@@ -672,6 +672,7 @@ mod tests {
     #[test]
     fn object_references_cannot_embed_credentials_or_signed_queries() {
         assert!(validate_object_uri(Some("s3://axiom/jobs/123/checkpoint")).is_ok());
+        assert!(validate_object_uri(Some("renderdisk://workspaces/job/attempt")).is_ok());
         assert!(validate_object_uri(Some("s3://user:secret@bucket/object")).is_err());
         assert!(validate_object_uri(Some("https://bucket/object?token=secret")).is_err());
         assert!(validate_object_uri(Some("/tmp/workspace")).is_err());
