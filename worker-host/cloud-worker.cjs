@@ -171,7 +171,10 @@ function createCloudWorker(options = {}) {
   }
   const sandboxExecutable = env.AXIOM_CLOUD_SANDBOX_EXECUTOR;
   const sandboxProfile = env.AXIOM_CLOUD_SANDBOX_PROFILE;
-  if (process.platform !== "linux" || typeof sandboxExecutable !== "string" || !path.isAbsolute(sandboxExecutable) || sandboxProfile !== "linux-bwrap-egress-proxy-v1") {
+  const sandboxDigest = env.AXIOM_CLOUD_SANDBOX_EXECUTOR_SHA256;
+  if (process.platform !== "linux" || typeof sandboxExecutable !== "string" || !path.isAbsolute(sandboxExecutable) ||
+      sandboxProfile !== "linux-bwrap-egress-proxy-v1" || env.AXIOM_CLOUD_DIRECT_EGRESS_GUARD !== "verified" ||
+      typeof sandboxDigest !== "string" || !/^[a-f0-9]{64}$/i.test(sandboxDigest)) {
     throw new Error("Cloud execution is disabled until a verified Linux sandbox executor and egress-restricted profile are configured.");
   }
   const model = env.AXIOM_CLOUD_OMNIROUTE_MODEL;
@@ -382,8 +385,11 @@ function createCloudWorker(options = {}) {
   async function start() {
     if (activePromise) throw new Error("Cloud worker is already running.");
     const sandboxStat = await fs.lstat(sandboxExecutable);
-    if (!sandboxStat.isFile() || sandboxStat.isSymbolicLink()) throw new Error("Sandbox executor must be a regular, non-symlink executable file.");
+    if (!sandboxStat.isFile() || sandboxStat.isSymbolicLink() || sandboxStat.size > 1024 * 1024) throw new Error("Sandbox executor must be a regular, bounded, non-symlink executable file.");
     await fs.access(sandboxExecutable, fsConstants.X_OK);
+    const sandboxBytes = await fs.readFile(sandboxExecutable);
+    const actualSandboxDigest = crypto.createHash("sha256").update(sandboxBytes).digest("hex");
+    if (actualSandboxDigest !== sandboxDigest.toLowerCase()) throw new Error("Sandbox executor digest does not match the pinned SHA-256.");
     await fs.mkdir(workspaceRoot, { recursive: true, mode: 0o700 });
     const rootStat = await fs.lstat(workspaceRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Durable workspace root must be a real directory.");
