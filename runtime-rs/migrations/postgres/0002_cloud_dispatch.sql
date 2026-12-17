@@ -4,6 +4,7 @@ BEGIN;
 CREATE TABLE IF NOT EXISTS axiom_job_attempts (
  attempt_id UUID PRIMARY KEY, job_id UUID NOT NULL REFERENCES axiom_jobs(job_id),
  attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+ tokens_reserved BIGINT NOT NULL DEFAULT 0 CHECK (tokens_reserved >= 0),
  worker_id TEXT NOT NULL CHECK (length(worker_id) BETWEEN 1 AND 128),
  lease_id UUID NOT NULL UNIQUE, fencing_token BIGINT NOT NULL CHECK (fencing_token > 0),
  status TEXT NOT NULL CHECK (status IN ('CLAIMED','PROVISIONING','RUNNING','EXECUTION_SUCCEEDED','EXECUTION_FAILED','CANCELLED','INTERRUPTED')),
@@ -261,6 +262,56 @@ BEGIN
 END;
 $interrupt_attempt$;
 
+CREATE OR REPLACE FUNCTION axiom_reserve_model_tokens(
+ p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,
+ p_fencing_token BIGINT,p_requested_tokens BIGINT
+) RETURNS BIGINT
+SECURITY DEFINER SET search_path = pg_catalog, public LANGUAGE plpgsql AS $reserve_tokens$
+DECLARE
+ v_state TEXT; v_current_attempt UUID; v_contract JSONB; v_lease RECORD; v_attempt RECORD;
+ v_budget BIGINT; v_used BIGINT; v_allowed BIGINT;
+BEGIN
+ IF p_worker_id IS NULL OR length(p_worker_id) NOT BETWEEN 1 AND 128
+ OR p_requested_tokens IS NULL OR p_requested_tokens NOT BETWEEN 1 AND 8192 THEN
+  RAISE EXCEPTION 'invalid model token reservation';
+ END IF;
+ IF pg_has_role(session_user,'axiom_worker','member') AND p_worker_id IS DISTINCT FROM session_user THEN
+  RAISE EXCEPTION 'worker identity does not match the authenticated database role';
+ END IF;
+ SELECT state,current_attempt_id,contract_json INTO v_state,v_current_attempt,v_contract
+ FROM axiom_jobs WHERE job_id=p_job_id FOR UPDATE;
+ IF NOT FOUND OR v_state IS DISTINCT FROM 'EXECUTING' OR v_current_attempt IS DISTINCT FROM p_attempt_id THEN
+  RAISE EXCEPTION 'job attempt is not the active execution';
+ END IF;
+ IF EXISTS (SELECT 1 FROM axiom_jobs WHERE job_id=p_job_id AND expires_at IS NOT NULL AND expires_at<=clock_timestamp()) THEN
+  RAISE EXCEPTION 'job deadline expired';
+ END IF;
+ SELECT lease.* INTO v_lease FROM axiom_worker_leases AS lease
+ WHERE lease.job_id=p_job_id FOR UPDATE;
+ IF NOT FOUND OR v_lease.attempt_id IS DISTINCT FROM p_attempt_id
+ OR v_lease.lease_id IS DISTINCT FROM p_lease_id
+ OR v_lease.worker_id IS DISTINCT FROM p_worker_id
+ OR v_lease.fencing_token IS DISTINCT FROM p_fencing_token
+ OR v_lease.expires_at<=clock_timestamp() THEN
+  RAISE EXCEPTION 'worker lease is no longer current';
+ END IF;
+ SELECT attempt.* INTO v_attempt FROM axiom_job_attempts AS attempt
+ WHERE attempt.job_id=p_job_id AND attempt.attempt_id=p_attempt_id FOR UPDATE;
+ IF NOT FOUND OR v_attempt.finished_at IS NOT NULL OR v_attempt.status NOT IN ('PROVISIONING','RUNNING') THEN
+  RAISE EXCEPTION 'attempt cannot reserve model tokens';
+ END IF;
+ v_budget := (v_contract->'budget'->>'max_tokens')::BIGINT;
+ IF v_budget IS NULL OR v_budget < 1 THEN RAISE EXCEPTION 'job model token budget is invalid'; END IF;
+ SELECT COALESCE(SUM(attempt.tokens_reserved),0) INTO v_used
+ FROM axiom_job_attempts AS attempt WHERE attempt.job_id=p_job_id;
+ v_allowed := LEAST(p_requested_tokens,8192,GREATEST(0,v_budget-v_used));
+ IF v_allowed <= 0 THEN RETURN 0; END IF;
+ UPDATE axiom_job_attempts SET tokens_reserved=tokens_reserved+v_allowed
+ WHERE job_id=p_job_id AND attempt_id=p_attempt_id;
+ RETURN v_allowed;
+END;
+$reserve_tokens$;
+
 CREATE OR REPLACE FUNCTION axiom_record_attempt_result(
  p_job_id UUID,p_attempt_id UUID,p_lease_id UUID,p_worker_id TEXT,p_fencing_token BIGINT,
  p_status TEXT,p_exit_code INTEGER,p_summary TEXT,p_checkpoint_uri TEXT DEFAULT NULL
@@ -320,6 +371,7 @@ REVOKE ALL ON FUNCTION axiom_mark_expired_attempt_interrupted(UUID,UUID) FROM PU
 REVOKE ALL ON FUNCTION axiom_lock_job_for_update(UUID,TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_lock_recovery_lease(UUID) FROM PUBLIC;
 REVOKE ALL ON FUNCTION axiom_lock_recovery_attempt(UUID,UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION axiom_reserve_model_tokens(UUID,UUID,UUID,TEXT,BIGINT,BIGINT) FROM PUBLIC;
 GRANT SELECT ON axiom_job_attempts TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_claim_next_job(TEXT,BIGINT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_worker_event_context(UUID,UUID,UUID,TEXT,BIGINT) TO axiom_runtime;
@@ -330,6 +382,7 @@ GRANT EXECUTE ON FUNCTION axiom_mark_expired_attempt_interrupted(UUID,UUID) TO a
 GRANT EXECUTE ON FUNCTION axiom_lock_job_for_update(UUID,TEXT) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_lock_recovery_lease(UUID) TO axiom_runtime;
 GRANT EXECUTE ON FUNCTION axiom_lock_recovery_attempt(UUID,UUID) TO axiom_runtime;
+GRANT EXECUTE ON FUNCTION axiom_reserve_model_tokens(UUID,UUID,UUID,TEXT,BIGINT,BIGINT) TO axiom_runtime,axiom_worker;
 
 DO $worker_role$ BEGIN
  CREATE ROLE axiom_worker NOLOGIN;
