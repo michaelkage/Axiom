@@ -222,7 +222,7 @@ function createNeonExecutionStore(options = {}) {
     async resumeRun(runId, ownerId) {
       return transaction(async client => {
         const result = await client.query(
-          "UPDATE axiom_cloud.runs SET status='active',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false AND blocked_reason IS DISTINCT FROM 'session_iteration_limit' RETURNING id",
+          "UPDATE axiom_cloud.runs SET status='active',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false AND blocked_reason IS NULL RETURNING id",
           [runId, ownerId]
         );
         if (result.rowCount !== 1) return false;
