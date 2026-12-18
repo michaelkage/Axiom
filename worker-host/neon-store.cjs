@@ -115,12 +115,12 @@ function createNeonExecutionStore(options = {}) {
         );
         const run = locked.rows[0];
         if (!run) return { accepted: false, reason: "run_not_found" };
-        if (run.status !== "active" || run.stop_requested) return { accepted: false, reason: "run_not_active", status: run.status };
         const prior = await client.query(
           "SELECT id,outcome FROM axiom_cloud.iteration_results WHERE run_id=$1 AND session_number=$2 AND iteration_number=$3",
           [runId, run.session_number, iterationNumber]
         );
         if (prior.rows[0]) return { accepted: false, duplicate: true, status: run.status, outcome: prior.rows[0].outcome };
+        if (run.status !== "active" || run.stop_requested) return { accepted: false, reason: "run_not_active", status: run.status };
         const expectedIteration = Number(run.session_iteration_count) + 1;
         if (iterationNumber !== expectedIteration) {
           throw new Error("Iteration result must be recorded exactly once and in order; expected " + expectedIteration + ".");
