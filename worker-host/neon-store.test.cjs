@@ -138,32 +138,38 @@ test("stop is owner-scoped and does not emit an event when ownership check fails
   assert.ok(pool.calls.some(call => call.sql === "COMMIT"));
 });
 
-test("iteration results are idempotent and the third identical failure blocks the run", async () => {
-  const run = { id: "run-1", status: "active", session_number: 1, session_iteration_count: 0, session_iteration_limit: 15, consecutive_failure_count: 0, last_failure_fingerprint: null, blocked_reason: null };
+test("third identical verification failure blocks the run and fences queued and active work", async () => {
+  const run = { id: "run-1", status: "active", stop_requested: false, session_number: 1, session_iteration_count: 0, session_iteration_limit: 15, consecutive_failure_count: 0, last_failure_fingerprint: null, blocked_reason: null };
   const responses = [];
   for (let i = 1; i <= 3; i++) {
-    responses.push({ rows: [ { ...run, session_iteration_count: i - 1, consecutive_failure_count: i - 1, last_failure_fingerprint: i === 1 ? null : "test:unit:failure-a" } ] });
+    responses.push({ rows: [] }); // BEGIN
+    responses.push({ rows: [{ ...run, session_iteration_count: i - 1, consecutive_failure_count: i - 1, last_failure_fingerprint: i === 1 ? null : "test:unit:failure-a" }] });
+    responses.push({ rows: [] }); // existing result lookup
     responses.push({ rows: [{ id: "iteration-" + i }], rowCount: 1 });
-    responses.push({ rows: [], rowCount: 1 });
-    responses.push({ rows: [], rowCount: 1 });
-    if (i === 3) { responses.push({ rows: [], rowCount: 1 }); responses.push({ rows: [], rowCount: 2 }); }
+    responses.push({ rows: [], rowCount: 1 }); // run counter update
+    responses.push({ rows: [], rowCount: 1 }); // event
+    if (i === 3) {
+      responses.push({ rows: [], rowCount: 1 }); // cancel active attempts
+      responses.push({ rows: [], rowCount: 2 }); // fence active and queued jobs
+    }
   }
   const pool = fakePool(responses);
   const store = createNeonExecutionStore({ pool });
-  const first = await store.recordIterationResult({ runId: "run-1", iterationNumber: 1, passed: false, failureFingerprint: "test:unit:failure-a" });
-  assert.equal(first.consecutiveFailureCount, 1);
-  const second = await store.recordIterationResult({ runId: "run-1", iterationNumber: 2, passed: false, failureFingerprint: "test:unit:failure-a" });
-  assert.equal(second.consecutiveFailureCount, 2);
+  assert.equal((await store.recordIterationResult({ runId: "run-1", iterationNumber: 1, passed: false, failureFingerprint: "test:unit:failure-a" })).consecutiveFailureCount, 1);
+  assert.equal((await store.recordIterationResult({ runId: "run-1", iterationNumber: 2, passed: false, failureFingerprint: "test:unit:failure-a" })).consecutiveFailureCount, 2);
   const third = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: false, failureFingerprint: "test:unit:failure-a" });
   assert.equal(third.failureBreaker, true);
   assert.equal(third.status, "blocked");
   assert.equal(third.blockedReason, "repeated_failure_breaker");
-  assert.ok(pool.calls.some(call => /UPDATE axiom_cloud\.jobs SET status='blocked'/.test(call.sql || "")));
+  assert.ok(pool.calls.some(call => /job_attempts a SET status='cancelled'/.test(call.sql || "")));
+  assert.ok(pool.calls.some(call => /jobs SET status='blocked'.*status IN \('queued','leased','running','reviewing'\)/.test(call.sql || "")));
 });
 
 test("passing verification resets the identical-failure streak", async () => {
   const pool = fakePool([
-    { rows: [{ id: "run-1", status: "active", session_number: 1, session_iteration_count: 2, session_iteration_limit: 15, consecutive_failure_count: 2, last_failure_fingerprint: "failure-x" }] },
+    { rows: [] }, // BEGIN
+    { rows: [{ id: "run-1", status: "active", stop_requested: false, session_number: 1, session_iteration_count: 2, session_iteration_limit: 15, consecutive_failure_count: 2, last_failure_fingerprint: "failure-x" }] },
+    { rows: [] }, // existing result lookup
     { rows: [{ id: "iteration-3" }], rowCount: 1 },
     { rows: [], rowCount: 1 },
     { rows: [], rowCount: 1 }
@@ -172,12 +178,25 @@ test("passing verification resets the identical-failure streak", async () => {
   const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: true, evidence: { exitCode: 0 } });
   assert.equal(result.consecutiveFailureCount, 0);
   assert.equal(result.status, "active");
-  assert.equal(pool.calls[3].params[2], 0);
-  assert.equal(pool.calls[3].params[3], null);
+  assert.equal(pool.calls[4].params[2], 0);
+  assert.equal(pool.calls[4].params[3], null);
+});
+
+test("iteration result replay is idempotent even after the run pauses", async () => {
+  const pool = fakePool([
+    { rows: [] }, // BEGIN
+    { rows: [{ id: "run-1", status: "paused", stop_requested: false, session_number: 1 }] },
+    { rows: [{ id: "result-1", outcome: "passed" }] }
+  ]);
+  const store = createNeonExecutionStore({ pool });
+  const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 15, passed: true });
+  assert.equal(result.duplicate, true);
+  assert.equal(result.status, "paused");
 });
 
 test("Continue starts a fresh 15-iteration session without resetting lifetime totals", async () => {
   const pool = fakePool([
+    { rows: [] }, // BEGIN
     { rows: [{ id: "run-1", session_number: 2 }], rowCount: 1 },
     { rows: [], rowCount: 1 }
   ]);
@@ -186,4 +205,11 @@ test("Continue starts a fresh 15-iteration session without resetting lifetime to
   assert.match(pool.calls[1].sql, /session_number=session_number\+1,session_iteration_count=0/);
   assert.match(pool.calls[1].sql, /blocked_reason='session_iteration_limit'/);
   assert.match(pool.calls[2].sql, /run\.continued/);
+});
+
+test("ordinary resume cannot bypass the session-limit Continue boundary", async () => {
+  const pool = fakePool([{ rows: [], rowCount: 0 }]);
+  const store = createNeonExecutionStore({ pool });
+  assert.equal(await store.resumeRun("run-1", "owner"), false);
+  assert.match(pool.calls[1].sql, /blocked_reason IS DISTINCT FROM 'session_iteration_limit'/);
 });
