@@ -196,6 +196,8 @@ test("session cap, Continue and repeated-failure breaker persist in PostgreSQL",
       iteration_count: 2, max_iterations: 2, blocked_reason: "lifetime_iteration_limit"
     });
     assert.equal(await store.continueRun(lifetimeRun.id, base.ownerId), false);
+    // Ordinary resume must not bypass the lifetime ceiling either.
+    assert.equal(await store.resumeRun(lifetimeRun.id, base.ownerId), false);
     assert.equal(await store.heartbeat(lifetimeJob.id, lifetimeJob.lease_token, 60), false);
     const lifetimeFenced = await pool.query(
       "SELECT status,lease_token FROM axiom_cloud.jobs WHERE id=$1",
