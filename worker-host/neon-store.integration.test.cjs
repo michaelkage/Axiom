@@ -147,6 +147,13 @@ test("session cap, Continue and repeated-failure breaker persist in PostgreSQL",
       });
       assert.equal(result.accepted, true);
       assert.equal(result.sessionIterationCount, iteration);
+      if (iteration === 1) {
+        const replay = await store.recordIterationResult({
+          runId: sessionRun.id, iterationNumber: 1, passed: true,
+          evidence: { testExitCode: 0, reviewerAccepted: true }
+        });
+        assert.equal(replay.duplicate, true);
+      }
     }
     const capped = await pool.query(
       "SELECT status,session_number,session_iteration_count,iteration_count,blocked_reason FROM axiom_cloud.runs WHERE id=$1",
@@ -164,8 +171,13 @@ test("session cap, Continue and repeated-failure breaker persist in PostgreSQL",
     assert.deepEqual(continued.rows[0], {
       status: "active", session_number: 2, session_iteration_count: 0, iteration_count: 15
     });
+    // Clear the session's unused planning job so the breaker test claims only its own work.
+    assert.equal(await store.requestStop(sessionRun.id, base.ownerId), true);
 
     const breakerRun = await store.createRun({ ...base, idempotencyKey: "failure-breaker-" + crypto.randomUUID() });
+    const activeJob = await store.claimNextJob("safety-breaker-worker", 60);
+    assert.ok(activeJob);
+    assert.equal(activeJob.run_id, breakerRun.id);
     for (let iteration = 1; iteration <= 3; iteration++) {
       const result = await store.recordIterationResult({
         runId: breakerRun.id, iterationNumber: iteration, passed: false,
@@ -188,6 +200,18 @@ test("session cap, Continue and repeated-failure breaker persist in PostgreSQL",
       [breakerRun.id]
     );
     assert.equal(queued.rows[0].status, "blocked");
+    assert.equal(await store.heartbeat(activeJob.id, activeJob.lease_token, 60), false);
+    const fenced = await pool.query(
+      "SELECT status,lease_token FROM axiom_cloud.jobs WHERE id=$1",
+      [activeJob.id]
+    );
+    assert.equal(fenced.rows[0].status, "blocked");
+    assert.equal(fenced.rows[0].lease_token, null);
+    const attempt = await pool.query(
+      "SELECT status FROM axiom_cloud.job_attempts WHERE lease_token=$1",
+      [activeJob.lease_token]
+    );
+    assert.equal(attempt.rows[0].status, "cancelled");
     const rejectedContinue = await store.continueRun(breakerRun.id, base.ownerId);
     assert.equal(rejectedContinue, false);
   } finally {
