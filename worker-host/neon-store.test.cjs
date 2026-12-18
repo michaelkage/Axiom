@@ -157,7 +157,7 @@ test("third identical verification failure blocks the run and fences queued and 
   const store = createNeonExecutionStore({ pool });
   assert.equal((await store.recordIterationResult({ runId: "run-1", iterationNumber: 1, passed: false, failureFingerprint: "test:unit:failure-a", evidence: { testExitCode: 1 } })).consecutiveFailureCount, 1);
   assert.equal((await store.recordIterationResult({ runId: "run-1", iterationNumber: 2, passed: false, failureFingerprint: "test:unit:failure-a", evidence: { testExitCode: 1 } })).consecutiveFailureCount, 2);
-  const third = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: false, failureFingerprint: "test:unit:failure-a" });
+  const third = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: false, failureFingerprint: "test:unit:failure-a", evidence: { testExitCode: 1 } });
   assert.equal(third.failureBreaker, true);
   assert.equal(third.status, "blocked");
   assert.equal(third.blockedReason, "repeated_failure_breaker");
