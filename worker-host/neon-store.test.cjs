@@ -213,3 +213,34 @@ test("ordinary resume cannot bypass the session-limit Continue boundary", async 
   assert.equal(await store.resumeRun("run-1", "owner"), false);
   assert.match(pool.calls[1].sql, /blocked_reason IS DISTINCT FROM 'session_iteration_limit'/);
 });
+
+
+test("lifetime iteration ceiling pauses permanently across Continue sessions and fences work", async () => {
+  const pool = fakePool([
+    { rows: [] }, // BEGIN
+    { rows: [{ id: "run-1", status: "active", stop_requested: false, max_iterations: 2, iteration_count: 1, session_number: 2, session_iteration_count: 0, session_iteration_limit: 15, consecutive_failure_count: 0, last_failure_fingerprint: null, blocked_reason: null }] },
+    { rows: [] }, // existing result lookup
+    { rows: [{ id: "iteration-1" }], rowCount: 1 },
+    { rows: [], rowCount: 1 }, // counters
+    { rows: [], rowCount: 1 }, // event
+    { rows: [], rowCount: 1 }, // cancel active attempts
+    { rows: [], rowCount: 2 }, // block queued and active jobs
+    { rows: [] }, // BEGIN for Continue
+    { rows: [], rowCount: 0 } // lifetime limit is not Continue-eligible
+  ]);
+  const store = createNeonExecutionStore({ pool });
+  const result = await store.recordIterationResult({
+    runId: "run-1", iterationNumber: 1, passed: true, evidence: { testExitCode: 0 }
+  });
+  assert.equal(result.accepted, true);
+  assert.equal(result.status, "paused");
+  assert.equal(result.blockedReason, "lifetime_iteration_limit");
+  assert.equal(result.lifetimeIterationCount, 2);
+  assert.equal(result.lifetimeLimitReached, true);
+  assert.match(pool.calls[5].params[2], /run\.lifetime_limit_reached/);
+  assert.match(pool.calls[6].sql, /job_attempts a SET status='cancelled'/);
+  assert.deepEqual(pool.calls[6].params, ["run-1", "lifetime_iteration_limit", "Run paused after reaching its configured lifetime iteration limit"]);
+  assert.match(pool.calls[7].sql, /jobs SET status='blocked'/);
+  assert.equal(await store.continueRun("run-1", "owner"), false);
+  assert.match(pool.calls[9].sql, /blocked_reason='session_iteration_limit'/);
+});
