@@ -44,6 +44,7 @@ records verification iterations.
 The database-backed store enforces these invariants:
 
 - Each Continue session has a hard maximum of 15 recorded verification iterations.
+- The configured `max_iterations` remains a separate lifetime ceiling across all Continue sessions. Reaching it pauses the run with `lifetime_iteration_limit`, fences active work and cannot be bypassed with Continue.
 - `session_number` and `session_iteration_count` reset only through the owner-scoped
   Continue operation. The lifetime `iteration_count` is never reset.
 - Iteration outcomes are unique by run, session and iteration; replays do not
