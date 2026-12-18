@@ -155,7 +155,7 @@ test("third identical verification failure blocks the run and fences queued and 
   }
   const pool = fakePool(responses);
   const store = createNeonExecutionStore({ pool });
-  assert.equal((await store.recordIterationResult({ runId: "run-1", iterationNumber: 1, passed: false, failureFingerprint: "test:unit:failure-a" })).consecutiveFailureCount, 1);
+  assert.equal((await store.recordIterationResult({ runId: "run-1", iterationNumber: 1, passed: false, failureFingerprint: "test:unit:failure-a", evidence: { testExitCode: 1 } })).consecutiveFailureCount, 1);
   assert.equal((await store.recordIterationResult({ runId: "run-1", iterationNumber: 2, passed: false, failureFingerprint: "test:unit:failure-a" })).consecutiveFailureCount, 2);
   const third = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: false, failureFingerprint: "test:unit:failure-a" });
   assert.equal(third.failureBreaker, true);
@@ -175,7 +175,7 @@ test("passing verification resets the identical-failure streak", async () => {
     { rows: [], rowCount: 1 }
   ]);
   const store = createNeonExecutionStore({ pool });
-  const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: true, evidence: { exitCode: 0 } });
+  const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: true, evidence: { testExitCode: 0 } });
   assert.equal(result.consecutiveFailureCount, 0);
   assert.equal(result.status, "active");
   assert.equal(pool.calls[4].params[2], 0);
@@ -189,7 +189,7 @@ test("iteration result replay is idempotent even after the run pauses", async ()
     { rows: [{ id: "result-1", outcome: "passed" }] }
   ]);
   const store = createNeonExecutionStore({ pool });
-  const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 15, passed: true });
+  const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 15, passed: true, evidence: { testExitCode: 0 } });
   assert.equal(result.duplicate, true);
   assert.equal(result.status, "paused");
 });
