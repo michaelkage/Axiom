@@ -137,3 +137,53 @@ test("stop is owner-scoped and does not emit an event when ownership check fails
   assert.equal(pool.calls.filter(call => /INSERT INTO axiom_cloud\.run_events/.test(call.sql || "")).length, 0);
   assert.ok(pool.calls.some(call => call.sql === "COMMIT"));
 });
+
+test("iteration results are idempotent and the third identical failure blocks the run", async () => {
+  const run = { id: "run-1", status: "active", session_number: 1, session_iteration_count: 0, session_iteration_limit: 15, consecutive_failure_count: 0, last_failure_fingerprint: null, blocked_reason: null };
+  const responses = [];
+  for (let i = 1; i <= 3; i++) {
+    responses.push({ rows: [ { ...run, session_iteration_count: i - 1, consecutive_failure_count: i - 1, last_failure_fingerprint: i === 1 ? null : "test:unit:failure-a" } ] });
+    responses.push({ rows: [{ id: "iteration-" + i }], rowCount: 1 });
+    responses.push({ rows: [], rowCount: 1 });
+    responses.push({ rows: [], rowCount: 1 });
+    if (i === 3) responses.push({ rows: [], rowCount: 2 });
+  }
+  const pool = fakePool(responses);
+  const store = createNeonExecutionStore({ pool });
+  const first = await store.recordIterationResult({ runId: "run-1", iterationNumber: 1, passed: false, failureFingerprint: "test:unit:failure-a" });
+  assert.equal(first.consecutiveFailureCount, 1);
+  const second = await store.recordIterationResult({ runId: "run-1", iterationNumber: 2, passed: false, failureFingerprint: "test:unit:failure-a" });
+  assert.equal(second.consecutiveFailureCount, 2);
+  const third = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: false, failureFingerprint: "test:unit:failure-a" });
+  assert.equal(third.failureBreaker, true);
+  assert.equal(third.status, "blocked");
+  assert.equal(third.blockedReason, "repeated_failure_breaker");
+  assert.ok(pool.calls.some(call => /UPDATE axiom_cloud\.jobs SET status='blocked'/.test(call.sql || "")));
+});
+
+test("passing verification resets the identical-failure streak", async () => {
+  const pool = fakePool([
+    { rows: [{ id: "run-1", status: "active", session_number: 1, session_iteration_count: 2, session_iteration_limit: 15, consecutive_failure_count: 2, last_failure_fingerprint: "failure-x" }] },
+    { rows: [{ id: "iteration-3" }], rowCount: 1 },
+    { rows: [], rowCount: 1 },
+    { rows: [], rowCount: 1 }
+  ]);
+  const store = createNeonExecutionStore({ pool });
+  const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: true, evidence: { exitCode: 0 } });
+  assert.equal(result.consecutiveFailureCount, 0);
+  assert.equal(result.status, "active");
+  assert.equal(pool.calls[3].params[2], 0);
+  assert.equal(pool.calls[3].params[3], null);
+});
+
+test("Continue starts a fresh 15-iteration session without resetting lifetime totals", async () => {
+  const pool = fakePool([
+    { rows: [{ id: "run-1", session_number: 2 }], rowCount: 1 },
+    { rows: [], rowCount: 1 }
+  ]);
+  const store = createNeonExecutionStore({ pool });
+  assert.equal(await store.continueRun("run-1", "owner"), true);
+  assert.match(pool.calls[1].sql, /session_number=session_number\+1,session_iteration_count=0/);
+  assert.match(pool.calls[1].sql, /blocked_reason='session_iteration_limit'/);
+  assert.match(pool.calls[2].sql, /run\.continued/);
+});
