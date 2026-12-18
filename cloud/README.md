@@ -35,6 +35,34 @@ Axiom clients (desktop, PWA and mobile) are command centres. They submit objecti
 ## Database migration
 Apply migrations/0001_execution_ledger.sql to a dedicated Neon database before connecting workers. This is a service-side schema. Do not grant browser roles access or expose the Neon connection string. Supabase Auth adapters are not part of this milestone; ownership validation remains an API boundary until the paused auth work is resumed.
 
+## Autonomous session safety migration
+
+Apply migrations in numeric order. After `0001_execution_ledger.sql`, apply
+`0002_session_safety_circuit_breakers.sql` before enabling a supervisor that
+records verification iterations.
+
+The database-backed store enforces these invariants:
+
+- Each Continue session has a hard maximum of 15 recorded verification iterations.
+- The configured `max_iterations` remains a separate lifetime ceiling across all Continue sessions. Reaching it pauses the run with `lifetime_iteration_limit`, fences active work and cannot be bypassed with Continue.
+- `session_number` and `session_iteration_count` reset only through the owner-scoped
+  Continue operation. The lifetime `iteration_count` is never reset.
+- Iteration outcomes are unique by run, session and iteration; replays do not
+  increment counters a second time.
+- Verification records must include an observed process `testExitCode`; a claimed
+  pass with a non-zero exit code, or a claimed failure with exit code zero, is rejected.
+- Consecutive failures count only while their stable failure fingerprint is identical.
+  A passing verification or a different fingerprint resets the streak appropriately.
+- The third consecutive identical failure blocks the run, cancels active attempts,
+  fences their leases and blocks queued jobs. Continue cannot bypass this breaker.
+- Reaching the 15-iteration session limit pauses the run. The owner must use Continue
+  to open a new session; ordinary resume cannot bypass the session boundary.
+
+Failure fingerprints must be derived by the verification handler from observed test
+or build identity and normalized output. Never use model-generated statements as
+evidence that a command passed. The worker handlers must persist the real command,
+exit code, output digest and failed-test identities in the evidence payload.
+
 ## Neon worker process
 
 The first durable worker consumer is implemented in `worker-host/cloud-worker.cjs`. It is deliberately separate from the local HTTP Worker Host:

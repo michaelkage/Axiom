@@ -99,6 +99,94 @@ function createNeonExecutionStore(options = {}) {
       return response.rows[0]?.accepted === true;
     },
 
+    async recordIterationResult(input) {
+      const runId = requiredString(input.runId, "runId", 128);
+      const iterationNumber = input.iterationNumber;
+      if (!Number.isInteger(iterationNumber) || iterationNumber < 1 || iterationNumber > 15) {
+        throw new RangeError("iterationNumber must be between 1 and 15.");
+      }
+      if (typeof input.passed !== "boolean") throw new TypeError("passed must be an explicit boolean.");
+      const passed = input.passed;
+      const fingerprint = passed ? null : requiredString(input.failureFingerprint, "failureFingerprint", 256);
+      const evidence = input.evidence && typeof input.evidence === "object" && !Array.isArray(input.evidence) ? input.evidence : {};
+      if (!Number.isInteger(evidence.testExitCode)) {
+        throw new TypeError("evidence.testExitCode must contain the observed test or build process exit code.");
+      }
+      if ((passed && evidence.testExitCode !== 0) || (!passed && evidence.testExitCode === 0)) {
+        throw new Error("The verification outcome must agree with the observed process exit code.");
+      }
+      return transaction(async client => {
+        const locked = await client.query(
+          "SELECT id,status,stop_requested,max_iterations,iteration_count,session_number,session_iteration_count,session_iteration_limit,consecutive_failure_count,last_failure_fingerprint,blocked_reason FROM axiom_cloud.runs WHERE id=$1 FOR UPDATE",
+          [runId]
+        );
+        const run = locked.rows[0];
+        if (!run) return { accepted: false, reason: "run_not_found" };
+        const prior = await client.query(
+          "SELECT id,outcome FROM axiom_cloud.iteration_results WHERE run_id=$1 AND session_number=$2 AND iteration_number=$3",
+          [runId, run.session_number, iterationNumber]
+        );
+        if (prior.rows[0]) return { accepted: false, duplicate: true, status: run.status, outcome: prior.rows[0].outcome };
+        if (run.status !== "active" || run.stop_requested) return { accepted: false, reason: "run_not_active", status: run.status };
+        const expectedIteration = Number(run.session_iteration_count) + 1;
+        if (iterationNumber !== expectedIteration) {
+          throw new Error("Iteration result must be recorded exactly once and in order; expected " + expectedIteration + ".");
+        }
+        const inserted = await client.query(
+          "INSERT INTO axiom_cloud.iteration_results(run_id,session_number,iteration_number,outcome,failure_fingerprint,evidence) VALUES ($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT(run_id,session_number,iteration_number) DO NOTHING RETURNING id",
+          [runId, run.session_number, iterationNumber, passed ? "passed" : "failed", fingerprint, JSON.stringify(evidence)]
+        );
+        if (inserted.rowCount !== 1) return { accepted: false, duplicate: true, status: run.status };
+        const sameFailure = !passed && run.last_failure_fingerprint === fingerprint;
+        const failureCount = passed ? 0 : (sameFailure ? Number(run.consecutive_failure_count) + 1 : 1);
+        const failureBreaker = !passed && failureCount >= 3;
+        const sessionCount = Number(run.session_iteration_count) + 1;
+        const lifetimeCount = Number(run.iteration_count) + 1;
+        const lifetimeLimitReached = lifetimeCount >= Number(run.max_iterations);
+        const sessionLimitReached = sessionCount >= Number(run.session_iteration_limit);
+        const nextStatus = failureBreaker ? "blocked" : lifetimeLimitReached || sessionLimitReached ? "paused" : "active";
+        const blockedReason = failureBreaker ? "repeated_failure_breaker" : lifetimeLimitReached ? "lifetime_iteration_limit" : sessionLimitReached ? "session_iteration_limit" : null;
+        await client.query(
+          "UPDATE axiom_cloud.runs SET session_iteration_count=$2,iteration_count=$3,consecutive_failure_count=$4,last_failure_fingerprint=$5,status=$6,blocked_reason=$7,updated_at=now() WHERE id=$1",
+          [runId, sessionCount, lifetimeCount, failureCount, passed ? null : fingerprint, nextStatus, blockedReason]
+        );
+        await client.query(
+          "INSERT INTO axiom_cloud.run_events(run_id,event_id,event_type,payload) VALUES ($1,$2,$3,$4::jsonb)",
+          [runId, crypto.randomUUID(), failureBreaker ? "run.repeated_failure_breaker" : lifetimeLimitReached ? "run.lifetime_limit_reached" : sessionLimitReached ? "run.session_limit_reached" : "run.iteration_recorded",
+            JSON.stringify({ sessionNumber: run.session_number, iterationNumber, outcome: passed ? "passed" : "failed", consecutiveFailureCount: failureCount, failureFingerprint: fingerprint, status: nextStatus, lifetimeIterationCount: lifetimeCount, maxIterations: Number(run.max_iterations), evidence })]
+        );
+        if (failureBreaker || lifetimeLimitReached) {
+          const haltCode = failureBreaker ? "repeated_failure_breaker" : "lifetime_iteration_limit";
+          const haltMessage = failureBreaker ? "Run blocked after three consecutive identical verification failures" : "Run paused after reaching its configured lifetime iteration limit";
+          await client.query(
+            "UPDATE axiom_cloud.job_attempts a SET status='cancelled',finished_at=now(),error=jsonb_build_object('code',$2,'message',$3) FROM axiom_cloud.jobs j WHERE a.job_id=j.id AND j.run_id=$1 AND j.status IN ('leased','running','reviewing') AND a.lease_token=j.lease_token AND a.status='running'",
+            [runId, haltCode, haltMessage]
+          );
+          await client.query(
+            "UPDATE axiom_cloud.jobs SET status='blocked',finished_at=now(),updated_at=now(),lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error=jsonb_build_object('code',$2,'message',$3) WHERE run_id=$1 AND status IN ('queued','leased','running','reviewing')",
+            [runId, haltCode, failureBreaker ? "Three consecutive verification iterations failed with the same fingerprint" : "Configured lifetime iteration limit reached"]
+          );
+        }
+        return { accepted: true, status: nextStatus, blockedReason, sessionNumber: Number(run.session_number), sessionIterationCount: sessionCount, lifetimeIterationCount: lifetimeCount, lifetimeLimitReached, sessionLimitReached, consecutiveFailureCount: failureCount, failureBreaker };
+      });
+    },
+
+    async continueRun(runId, ownerId) {
+      requiredString(ownerId, "ownerId", 256);
+      return transaction(async client => {
+        const result = await client.query(
+          "UPDATE axiom_cloud.runs SET status='active',session_number=session_number+1,session_iteration_count=0,blocked_reason=NULL,updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false AND blocked_reason='session_iteration_limit' RETURNING id,session_number",
+          [runId, ownerId]
+        );
+        if (result.rowCount !== 1) return false;
+        await client.query(
+          "INSERT INTO axiom_cloud.run_events(run_id,event_id,event_type,payload) VALUES ($1,$2,'run.continued',$3::jsonb)",
+          [runId, crypto.randomUUID(), JSON.stringify({ sessionNumber: result.rows[0].session_number, sessionIterationLimit: 15 })]
+        );
+        return true;
+      });
+    },
+
     async appendEvent(runId, eventType, payload = {}, jobId = null, eventId = crypto.randomUUID()) {
       requiredString(eventType, "eventType", 120);
       const result = await pool.query(
@@ -134,7 +222,7 @@ function createNeonExecutionStore(options = {}) {
     async resumeRun(runId, ownerId) {
       return transaction(async client => {
         const result = await client.query(
-          "UPDATE axiom_cloud.runs SET status='active',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false RETURNING id",
+          "UPDATE axiom_cloud.runs SET status='active',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false AND blocked_reason IS NULL RETURNING id",
           [runId, ownerId]
         );
         if (result.rowCount !== 1) return false;
