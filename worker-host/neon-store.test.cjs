@@ -146,7 +146,7 @@ test("iteration results are idempotent and the third identical failure blocks th
     responses.push({ rows: [{ id: "iteration-" + i }], rowCount: 1 });
     responses.push({ rows: [], rowCount: 1 });
     responses.push({ rows: [], rowCount: 1 });
-    if (i === 3) responses.push({ rows: [], rowCount: 2 });
+    if (i === 3) { responses.push({ rows: [], rowCount: 1 }); responses.push({ rows: [], rowCount: 2 }); }
   }
   const pool = fakePool(responses);
   const store = createNeonExecutionStore({ pool });
