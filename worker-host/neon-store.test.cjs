@@ -207,11 +207,12 @@ test("Continue starts a fresh 15-iteration session without resetting lifetime to
   assert.match(pool.calls[2].sql, /run\.continued/);
 });
 
-test("ordinary resume cannot bypass the session-limit Continue boundary", async () => {
+test("ordinary resume cannot bypass session or lifetime iteration limits", async () => {
   const pool = fakePool([{ rows: [], rowCount: 0 }]);
   const store = createNeonExecutionStore({ pool });
   assert.equal(await store.resumeRun("run-1", "owner"), false);
-  assert.match(pool.calls[1].sql, /blocked_reason IS DISTINCT FROM 'session_iteration_limit'/);
+  assert.match(pool.calls[1].sql, /blocked_reason IS NULL/);
+  assert.doesNotMatch(pool.calls[1].sql, /IS DISTINCT FROM/);
 });
 
 
