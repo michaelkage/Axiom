@@ -178,8 +178,8 @@ test("passing verification resets the identical-failure streak", async () => {
   const result = await store.recordIterationResult({ runId: "run-1", iterationNumber: 3, passed: true, evidence: { testExitCode: 0 } });
   assert.equal(result.consecutiveFailureCount, 0);
   assert.equal(result.status, "active");
-  assert.equal(pool.calls[4].params[2], 0);
-  assert.equal(pool.calls[4].params[3], null);
+  assert.equal(pool.calls[4].params[3], 0);
+  assert.equal(pool.calls[4].params[4], null);
 });
 
 test("iteration result replay is idempotent even after the run pauses", async () => {
