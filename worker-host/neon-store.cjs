@@ -105,9 +105,16 @@ function createNeonExecutionStore(options = {}) {
       if (!Number.isInteger(iterationNumber) || iterationNumber < 1 || iterationNumber > 15) {
         throw new RangeError("iterationNumber must be between 1 and 15.");
       }
-      const passed = input.passed === true;
+      if (typeof input.passed !== "boolean") throw new TypeError("passed must be an explicit boolean.");
+      const passed = input.passed;
       const fingerprint = passed ? null : requiredString(input.failureFingerprint, "failureFingerprint", 256);
       const evidence = input.evidence && typeof input.evidence === "object" && !Array.isArray(input.evidence) ? input.evidence : {};
+      if (!Number.isInteger(evidence.testExitCode)) {
+        throw new TypeError("evidence.testExitCode must contain the observed test or build process exit code.");
+      }
+      if ((passed && evidence.testExitCode !== 0) || (!passed && evidence.testExitCode === 0)) {
+        throw new Error("The verification outcome must agree with the observed process exit code.");
+      }
       return transaction(async client => {
         const locked = await client.query(
           "SELECT id,status,stop_requested,session_number,session_iteration_count,session_iteration_limit,consecutive_failure_count,last_failure_fingerprint,blocked_reason FROM axiom_cloud.runs WHERE id=$1 FOR UPDATE",
