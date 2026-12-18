@@ -174,6 +174,36 @@ test("session cap, Continue and repeated-failure breaker persist in PostgreSQL",
     // Clear the session's unused planning job so the breaker test claims only its own work.
     assert.equal(await store.requestStop(sessionRun.id, base.ownerId), true);
 
+    const lifetimeRun = await store.createRun({
+      ...base, maxIterations: 2, idempotencyKey: "lifetime-limit-" + crypto.randomUUID()
+    });
+    const lifetimeJob = await store.claimNextJob("safety-lifetime-worker", 60);
+    assert.ok(lifetimeJob);
+    assert.equal(lifetimeJob.run_id, lifetimeRun.id);
+    for (let iteration = 1; iteration <= 2; iteration++) {
+      const result = await store.recordIterationResult({
+        runId: lifetimeRun.id, iterationNumber: iteration, passed: true,
+        evidence: { testExitCode: 0, reviewerAccepted: true }
+      });
+      assert.equal(result.accepted, true);
+    }
+    const lifetimeCapped = await pool.query(
+      "SELECT status,session_number,session_iteration_count,iteration_count,max_iterations,blocked_reason FROM axiom_cloud.runs WHERE id=$1",
+      [lifetimeRun.id]
+    );
+    assert.deepEqual(lifetimeCapped.rows[0], {
+      status: "paused", session_number: 1, session_iteration_count: 2,
+      iteration_count: 2, max_iterations: 2, blocked_reason: "lifetime_iteration_limit"
+    });
+    assert.equal(await store.continueRun(lifetimeRun.id, base.ownerId), false);
+    assert.equal(await store.heartbeat(lifetimeJob.id, lifetimeJob.lease_token, 60), false);
+    const lifetimeFenced = await pool.query(
+      "SELECT status,lease_token FROM axiom_cloud.jobs WHERE id=$1",
+      [lifetimeJob.id]
+    );
+    assert.equal(lifetimeFenced.rows[0].status, "blocked");
+    assert.equal(lifetimeFenced.rows[0].lease_token, null);
+
     const breakerRun = await store.createRun({ ...base, idempotencyKey: "failure-breaker-" + crypto.randomUUID() });
     const activeJob = await store.claimNextJob("safety-breaker-worker", 60);
     assert.ok(activeJob);
