@@ -1,4 +1,5 @@
 "use strict";
+const crypto = require("node:crypto");
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -113,6 +114,82 @@ test("Neon ledger migration and execution lifecycle work on real PostgreSQL", {
     );
     assert.equal(cancelled.rows[0].status, "cancelled");
     assert.equal(cancelled.rows[0].lease_token, null);
+  } finally {
+    await pool.end();
+  }
+});
+
+
+test("session cap, Continue and repeated-failure breaker persist in PostgreSQL", {
+  skip: !connectionString
+}, async () => {
+  const pool = new Pool({ connectionString, max: 5 });
+  const store = createNeonExecutionStore({ pool });
+  try {
+    const migrationRoot = path.join(__dirname, "..", "cloud", "migrations");
+    await pool.query(fs.readFileSync(path.join(migrationRoot, "0001_execution_ledger.sql"), "utf8"));
+    await pool.query(fs.readFileSync(path.join(migrationRoot, "0002_session_safety_circuit_breakers.sql"), "utf8"));
+
+    const base = {
+      ownerId: "safety-integration-owner",
+      projectId: "safety-integration-project",
+      repositoryUrl: "https://github.com/example/repository.git",
+      baseBranch: "main",
+      objective: "Verify session safety",
+      maxIterations: 100
+    };
+
+    const sessionRun = await store.createRun({ ...base, idempotencyKey: "session-limit-" + crypto.randomUUID() });
+    for (let iteration = 1; iteration <= 15; iteration++) {
+      const result = await store.recordIterationResult({
+        runId: sessionRun.id, iterationNumber: iteration, passed: true,
+        evidence: { testExitCode: 0, reviewerAccepted: true }
+      });
+      assert.equal(result.accepted, true);
+      assert.equal(result.sessionIterationCount, iteration);
+    }
+    const capped = await pool.query(
+      "SELECT status,session_number,session_iteration_count,iteration_count,blocked_reason FROM axiom_cloud.runs WHERE id=$1",
+      [sessionRun.id]
+    );
+    assert.deepEqual(capped.rows[0], {
+      status: "paused", session_number: 1, session_iteration_count: 15,
+      iteration_count: 15, blocked_reason: "session_iteration_limit"
+    });
+    assert.equal(await store.continueRun(sessionRun.id, base.ownerId), true);
+    const continued = await pool.query(
+      "SELECT status,session_number,session_iteration_count,iteration_count FROM axiom_cloud.runs WHERE id=$1",
+      [sessionRun.id]
+    );
+    assert.deepEqual(continued.rows[0], {
+      status: "active", session_number: 2, session_iteration_count: 0, iteration_count: 15
+    });
+
+    const breakerRun = await store.createRun({ ...base, idempotencyKey: "failure-breaker-" + crypto.randomUUID() });
+    for (let iteration = 1; iteration <= 3; iteration++) {
+      const result = await store.recordIterationResult({
+        runId: breakerRun.id, iterationNumber: iteration, passed: false,
+        failureFingerprint: "tests:unit:assertion-failed:stable-hash",
+        evidence: { testExitCode: 1, failedTestIds: ["unit/example.test.js::rejects-invalid-input"] }
+      });
+      assert.equal(result.consecutiveFailureCount, iteration);
+    }
+    const blocked = await pool.query(
+      "SELECT status,consecutive_failure_count,last_failure_fingerprint,blocked_reason FROM axiom_cloud.runs WHERE id=$1",
+      [breakerRun.id]
+    );
+    assert.deepEqual(blocked.rows[0], {
+      status: "blocked", consecutive_failure_count: 3,
+      last_failure_fingerprint: "tests:unit:assertion-failed:stable-hash",
+      blocked_reason: "repeated_failure_breaker"
+    });
+    const queued = await pool.query(
+      "SELECT status FROM axiom_cloud.jobs WHERE run_id=$1",
+      [breakerRun.id]
+    );
+    assert.equal(queued.rows[0].status, "blocked");
+    const rejectedContinue = await store.continueRun(breakerRun.id, base.ownerId);
+    assert.equal(rejectedContinue, false);
   } finally {
     await pool.end();
   }
