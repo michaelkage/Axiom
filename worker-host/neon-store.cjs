@@ -110,7 +110,7 @@ function createNeonExecutionStore(options = {}) {
       const evidence = input.evidence && typeof input.evidence === "object" && !Array.isArray(input.evidence) ? input.evidence : {};
       return transaction(async client => {
         const locked = await client.query(
-          "SELECT id,status,session_number,session_iteration_count,session_iteration_limit,consecutive_failure_count,last_failure_fingerprint,blocked_reason FROM axiom_cloud.runs WHERE id=$1 FOR UPDATE",
+          "SELECT id,status,stop_requested,session_number,session_iteration_count,session_iteration_limit,consecutive_failure_count,last_failure_fingerprint,blocked_reason FROM axiom_cloud.runs WHERE id=$1 FOR UPDATE",
           [runId]
         );
         const run = locked.rows[0];
