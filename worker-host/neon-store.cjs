@@ -117,7 +117,7 @@ function createNeonExecutionStore(options = {}) {
       }
       return transaction(async client => {
         const locked = await client.query(
-          "SELECT id,status,stop_requested,session_number,session_iteration_count,session_iteration_limit,consecutive_failure_count,last_failure_fingerprint,blocked_reason FROM axiom_cloud.runs WHERE id=$1 FOR UPDATE",
+          "SELECT id,status,stop_requested,max_iterations,iteration_count,session_number,session_iteration_count,session_iteration_limit,consecutive_failure_count,last_failure_fingerprint,blocked_reason FROM axiom_cloud.runs WHERE id=$1 FOR UPDATE",
           [runId]
         );
         const run = locked.rows[0];
@@ -141,29 +141,33 @@ function createNeonExecutionStore(options = {}) {
         const failureCount = passed ? 0 : (sameFailure ? Number(run.consecutive_failure_count) + 1 : 1);
         const failureBreaker = !passed && failureCount >= 3;
         const sessionCount = Number(run.session_iteration_count) + 1;
+        const lifetimeCount = Number(run.iteration_count) + 1;
+        const lifetimeLimitReached = lifetimeCount >= Number(run.max_iterations);
         const sessionLimitReached = sessionCount >= Number(run.session_iteration_limit);
-        const nextStatus = failureBreaker ? "blocked" : sessionLimitReached ? "paused" : "active";
-        const blockedReason = failureBreaker ? "repeated_failure_breaker" : sessionLimitReached ? "session_iteration_limit" : null;
+        const nextStatus = failureBreaker ? "blocked" : lifetimeLimitReached || sessionLimitReached ? "paused" : "active";
+        const blockedReason = failureBreaker ? "repeated_failure_breaker" : lifetimeLimitReached ? "lifetime_iteration_limit" : sessionLimitReached ? "session_iteration_limit" : null;
         await client.query(
-          "UPDATE axiom_cloud.runs SET session_iteration_count=$2,iteration_count=iteration_count+1,consecutive_failure_count=$3,last_failure_fingerprint=$4,status=$5,blocked_reason=$6,updated_at=now() WHERE id=$1",
-          [runId, sessionCount, failureCount, passed ? null : fingerprint, nextStatus, blockedReason]
+          "UPDATE axiom_cloud.runs SET session_iteration_count=$2,iteration_count=$3,consecutive_failure_count=$4,last_failure_fingerprint=$5,status=$6,blocked_reason=$7,updated_at=now() WHERE id=$1",
+          [runId, sessionCount, lifetimeCount, failureCount, passed ? null : fingerprint, nextStatus, blockedReason]
         );
         await client.query(
           "INSERT INTO axiom_cloud.run_events(run_id,event_id,event_type,payload) VALUES ($1,$2,$3,$4::jsonb)",
-          [runId, crypto.randomUUID(), failureBreaker ? "run.repeated_failure_breaker" : sessionLimitReached ? "run.session_limit_reached" : "run.iteration_recorded",
-            JSON.stringify({ sessionNumber: run.session_number, iterationNumber, outcome: passed ? "passed" : "failed", consecutiveFailureCount: failureCount, failureFingerprint: fingerprint, status: nextStatus, evidence })]
+          [runId, crypto.randomUUID(), failureBreaker ? "run.repeated_failure_breaker" : lifetimeLimitReached ? "run.lifetime_limit_reached" : sessionLimitReached ? "run.session_limit_reached" : "run.iteration_recorded",
+            JSON.stringify({ sessionNumber: run.session_number, iterationNumber, outcome: passed ? "passed" : "failed", consecutiveFailureCount: failureCount, failureFingerprint: fingerprint, status: nextStatus, lifetimeIterationCount: lifetimeCount, maxIterations: Number(run.max_iterations), evidence })]
         );
-        if (failureBreaker) {
+        if (failureBreaker || lifetimeLimitReached) {
+          const haltCode = failureBreaker ? "repeated_failure_breaker" : "lifetime_iteration_limit";
+          const haltMessage = failureBreaker ? "Run blocked after three consecutive identical verification failures" : "Run paused after reaching its configured lifetime iteration limit";
           await client.query(
-            "UPDATE axiom_cloud.job_attempts a SET status='cancelled',finished_at=now(),error=jsonb_build_object('code','repeated_failure_breaker','message','Run blocked after three consecutive identical verification failures') FROM axiom_cloud.jobs j WHERE a.job_id=j.id AND j.run_id=$1 AND j.status IN ('leased','running','reviewing') AND a.lease_token=j.lease_token AND a.status='running'",
-            [runId]
+            "UPDATE axiom_cloud.job_attempts a SET status='cancelled',finished_at=now(),error=jsonb_build_object('code',$2,'message',$3) FROM axiom_cloud.jobs j WHERE a.job_id=j.id AND j.run_id=$1 AND j.status IN ('leased','running','reviewing') AND a.lease_token=j.lease_token AND a.status='running'",
+            [runId, haltCode, haltMessage]
           );
           await client.query(
-            "UPDATE axiom_cloud.jobs SET status='blocked',finished_at=now(),updated_at=now(),lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error=jsonb_build_object('code','repeated_failure_breaker','message','Three consecutive verification iterations failed with the same fingerprint') WHERE run_id=$1 AND status IN ('queued','leased','running','reviewing')",
-            [runId]
+            "UPDATE axiom_cloud.jobs SET status='blocked',finished_at=now(),updated_at=now(),lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error=jsonb_build_object('code',$2,'message',$3) WHERE run_id=$1 AND status IN ('queued','leased','running','reviewing')",
+            [runId, haltCode, failureBreaker ? "Three consecutive verification iterations failed with the same fingerprint" : "Configured lifetime iteration limit reached"]
           );
         }
-        return { accepted: true, status: nextStatus, blockedReason, sessionNumber: Number(run.session_number), sessionIterationCount: sessionCount, consecutiveFailureCount: failureCount, sessionLimitReached, failureBreaker };
+        return { accepted: true, status: nextStatus, blockedReason, sessionNumber: Number(run.session_number), sessionIterationCount: sessionCount, lifetimeIterationCount: lifetimeCount, lifetimeLimitReached, sessionLimitReached, consecutiveFailureCount: failureCount, failureBreaker };
       });
     },
 
