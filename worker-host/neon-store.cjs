@@ -116,6 +116,11 @@ function createNeonExecutionStore(options = {}) {
         const run = locked.rows[0];
         if (!run) return { accepted: false, reason: "run_not_found" };
         if (run.status !== "active" || run.stop_requested) return { accepted: false, reason: "run_not_active", status: run.status };
+        const prior = await client.query(
+          "SELECT id,outcome FROM axiom_cloud.iteration_results WHERE run_id=$1 AND session_number=$2 AND iteration_number=$3",
+          [runId, run.session_number, iterationNumber]
+        );
+        if (prior.rows[0]) return { accepted: false, duplicate: true, status: run.status, outcome: prior.rows[0].outcome };
         const expectedIteration = Number(run.session_iteration_count) + 1;
         if (iterationNumber !== expectedIteration) {
           throw new Error("Iteration result must be recorded exactly once and in order; expected " + expectedIteration + ".");
@@ -143,7 +148,11 @@ function createNeonExecutionStore(options = {}) {
         );
         if (failureBreaker) {
           await client.query(
-            "UPDATE axiom_cloud.jobs SET status='blocked',finished_at=now(),updated_at=now(),error=jsonb_build_object('code','repeated_failure_breaker','message','Three consecutive verification iterations failed with the same fingerprint') WHERE run_id=$1 AND status='queued'",
+            "UPDATE axiom_cloud.job_attempts a SET status='cancelled',finished_at=now(),error=jsonb_build_object('code','repeated_failure_breaker','message','Run blocked after three consecutive identical verification failures') FROM axiom_cloud.jobs j WHERE a.job_id=j.id AND j.run_id=$1 AND j.status IN ('leased','running','reviewing') AND a.lease_token=j.lease_token AND a.status='running'",
+            [runId]
+          );
+          await client.query(
+            "UPDATE axiom_cloud.jobs SET status='blocked',finished_at=now(),updated_at=now(),lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error=jsonb_build_object('code','repeated_failure_breaker','message','Three consecutive verification iterations failed with the same fingerprint') WHERE run_id=$1 AND status IN ('queued','leased','running','reviewing')",
             [runId]
           );
         }
@@ -202,7 +211,7 @@ function createNeonExecutionStore(options = {}) {
     async resumeRun(runId, ownerId) {
       return transaction(async client => {
         const result = await client.query(
-          "UPDATE axiom_cloud.runs SET status='active',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false RETURNING id",
+          "UPDATE axiom_cloud.runs SET status='active',updated_at=now() WHERE id=$1 AND owner_id=$2 AND status='paused' AND stop_requested=false AND blocked_reason IS DISTINCT FROM 'session_iteration_limit' RETURNING id",
           [runId, ownerId]
         );
         if (result.rowCount !== 1) return false;
