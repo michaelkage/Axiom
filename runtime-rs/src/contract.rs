@@ -152,6 +152,7 @@ impl JobContract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn streaming_digest_matches_canonical_serialization() {
