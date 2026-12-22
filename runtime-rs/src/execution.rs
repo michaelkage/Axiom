@@ -291,6 +291,25 @@ mod tests {
         }
     }
 
+    struct PanicOnceBackend(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl ExecutionBackend for PanicOnceBackend {
+        async fn execute(
+            &self,
+            request: ExecutionRequest,
+            _context: ExecutionContext,
+        ) -> Result<ExecutionOutput, ExecutionError> {
+            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                panic!("simulated backend panic");
+            }
+            Ok(ExecutionOutput {
+                bytes: request.contract.description.into_bytes(),
+                media_type: "text/plain".into(),
+            })
+        }
+    }
+
     struct WaitingBackend;
 
     #[async_trait]
@@ -381,9 +400,23 @@ mod tests {
         pool.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn worker_pool_restarts_a_panicked_worker() {
+        let backend = Arc::new(PanicOnceBackend(std::sync::atomic::AtomicBool::new(false)));
+        let pool = WorkerPool::start(backend, 1, 2).unwrap();
+
+        let first = pool.submit(contract(1_000, 128)).await.unwrap();
+        assert_eq!(first.result().await.unwrap_err(), ExecutionError::ShuttingDown);
+
+        let second = pool.submit(contract(1_000, 128)).await.unwrap();
+        assert_eq!(second.result().await.unwrap().bytes, b"bounded worker test");
+        pool.shutdown().await;
+    }
+
     #[test]
-    fn worker_pool_requires_finite_capacity() {
+    fn worker_pool_requires_finite_capacity_and_runtime() {
         assert!(WorkerPool::start(Arc::new(EchoBackend), 0, 1).is_err());
         assert!(WorkerPool::start(Arc::new(EchoBackend), 1, 0).is_err());
+        assert!(WorkerPool::start(Arc::new(EchoBackend), 1, 1).is_err());
     }
 }
