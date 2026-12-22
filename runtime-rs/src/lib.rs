@@ -9,6 +9,7 @@ pub mod commit;
 pub mod checkpoint;
 pub mod contract;
 pub mod error;
+pub mod execution;
 pub mod ledger;
 pub mod sandbox;
 pub mod scheduler;
