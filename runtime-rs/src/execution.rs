@@ -23,9 +23,13 @@ pub struct ExecutionRequest {
     pub attempt_id: Uuid,
 }
 
+/// Receipt for an artifact already streamed into the durable artifact store.
+/// Worker messages carry metadata only; they never buffer complete output files.
 #[derive(Clone, Debug, Default)]
 pub struct ExecutionOutput {
-    pub bytes: Vec<u8>,
+    pub artifact_id: String,
+    pub digest: String,
+    pub size_bytes: u64,
     pub media_type: String,
 }
 
@@ -46,6 +50,7 @@ pub enum ExecutionError {
 #[derive(Clone)]
 pub struct ExecutionContext {
     cancellation: CancellationToken,
+    max_output_bytes: u64,
 }
 
 impl ExecutionContext {
@@ -55,6 +60,12 @@ impl ExecutionContext {
 
     pub async fn cancelled(&self) {
         self.cancellation.cancelled().await;
+    }
+
+    /// Maximum artifact size accepted for this execution. Backends must enforce
+    /// this while streaming, before committing bytes to durable storage.
+    pub fn max_output_bytes(&self) -> u64 {
+        self.max_output_bytes
     }
 }
 
@@ -239,7 +250,10 @@ async fn worker_loop(
         }
 
         let timeout = Duration::from_millis(queued.request.contract.budget.max_wall_time_ms);
-        let context = ExecutionContext { cancellation: queued.cancellation.clone() };
+        let context = ExecutionContext {
+            cancellation: queued.cancellation.clone(),
+            max_output_bytes: queued.request.contract.budget.max_storage_bytes,
+        };
         let result = tokio::select! {
             _ = shutdown.cancelled() => {
                 queued.cancellation.cancel();
@@ -249,11 +263,16 @@ async fn worker_loop(
             result = time::timeout(timeout, backend.execute(queued.request.clone(), context)) => {
                 match result {
                     Ok(result) => result.and_then(|output| {
-                        if output.bytes.len() as u64 > queued.request.contract.budget.max_storage_bytes {
-                            Err(ExecutionError::OutputLimitExceeded)
-                        } else {
-                            Ok(output)
+                        if output.size_bytes > queued.request.contract.budget.max_storage_bytes {
+                            return Err(ExecutionError::OutputLimitExceeded);
                         }
+                        if output.artifact_id.is_empty()
+                            || output.digest.len() != 64
+                            || !output.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        {
+                            return Err(ExecutionError::Backend("backend returned an invalid artifact receipt".into()));
+                        }
+                        Ok(output)
                     }),
                     Err(_) => {
                         queued.cancellation.cancel();
@@ -284,8 +303,11 @@ mod tests {
             request: ExecutionRequest,
             _context: ExecutionContext,
         ) -> Result<ExecutionOutput, ExecutionError> {
+            let bytes = request.contract.description.as_bytes();
             Ok(ExecutionOutput {
-                bytes: request.contract.description.into_bytes(),
+                artifact_id: "test-artifact".into(),
+                digest: crate::ledger::digest(bytes),
+                size_bytes: bytes.len() as u64,
                 media_type: "text/plain".into(),
             })
         }
@@ -303,8 +325,11 @@ mod tests {
             if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 panic!("simulated backend panic");
             }
+            let bytes = request.contract.description.as_bytes();
             Ok(ExecutionOutput {
-                bytes: request.contract.description.into_bytes(),
+                artifact_id: "test-artifact".into(),
+                digest: crate::ledger::digest(bytes),
+                size_bytes: bytes.len() as u64,
                 media_type: "text/plain".into(),
             })
         }
@@ -371,7 +396,8 @@ mod tests {
         let pool = WorkerPool::start(Arc::new(EchoBackend), 2, 4).unwrap();
         let handle = pool.submit(contract(1_000, 128)).await.unwrap();
         let output = handle.result().await.unwrap();
-        assert_eq!(output.bytes, b"bounded worker test");
+        assert_eq!(output.size_bytes, b"bounded worker test".len() as u64);
+        assert_eq!(output.digest, crate::ledger::digest(b"bounded worker test"));
         pool.shutdown().await;
     }
 
@@ -409,7 +435,7 @@ mod tests {
         assert_eq!(first.result().await.unwrap_err(), ExecutionError::ShuttingDown);
 
         let second = pool.submit(contract(1_000, 128)).await.unwrap();
-        assert_eq!(second.result().await.unwrap().bytes, b"bounded worker test");
+        assert_eq!(second.result().await.unwrap().size_bytes, b"bounded worker test".len() as u64);
         pool.shutdown().await;
     }
 
