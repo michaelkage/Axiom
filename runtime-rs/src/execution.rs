@@ -1,0 +1,383 @@
+//! Bounded asynchronous worker supervision.
+//!
+//! This module owns scheduling and cancellation, not operating-system isolation.
+//! Backends must dispatch through a real platform sandbox before executing
+//! untrusted workloads.
+
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use tokio::{
+    sync::{mpsc, oneshot, Mutex},
+    task::{JoinHandle, JoinSet},
+    time,
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{contract::JobContract, RuntimeError, RuntimeResult};
+
+#[derive(Clone, Debug)]
+pub struct ExecutionRequest {
+    pub contract: JobContract,
+    pub attempt_id: Uuid,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExecutionOutput {
+    pub bytes: Vec<u8>,
+    pub media_type: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ExecutionError {
+    #[error("execution was cancelled")]
+    Cancelled,
+    #[error("execution exceeded its wall-time budget")]
+    TimedOut,
+    #[error("execution output exceeded its storage budget")]
+    OutputLimitExceeded,
+    #[error("execution backend failed: {0}")]
+    Backend(String),
+    #[error("worker pool is shutting down")]
+    ShuttingDown,
+}
+
+#[derive(Clone)]
+pub struct ExecutionContext {
+    cancellation: CancellationToken,
+}
+
+impl ExecutionContext {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    pub async fn cancelled(&self) {
+        self.cancellation.cancelled().await;
+    }
+}
+
+/// Implementations must enforce OS-level filesystem, process, network and
+/// memory restrictions. This trait is only the bounded orchestration boundary.
+#[async_trait]
+pub trait ExecutionBackend: Send + Sync + 'static {
+    async fn execute(
+        &self,
+        request: ExecutionRequest,
+        context: ExecutionContext,
+    ) -> Result<ExecutionOutput, ExecutionError>;
+}
+
+struct QueuedExecution {
+    request: ExecutionRequest,
+    cancellation: CancellationToken,
+    response: oneshot::Sender<Result<ExecutionOutput, ExecutionError>>,
+}
+
+struct PoolInner {
+    sender: mpsc::Sender<QueuedExecution>,
+    shutdown: CancellationToken,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub struct WorkerPool {
+    inner: Arc<PoolInner>,
+}
+
+pub struct ExecutionHandle {
+    response: oneshot::Receiver<Result<ExecutionOutput, ExecutionError>>,
+    cancellation: CancellationToken,
+}
+
+impl ExecutionHandle {
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    pub async fn result(self) -> Result<ExecutionOutput, ExecutionError> {
+        self.response.await.unwrap_or(Err(ExecutionError::ShuttingDown))
+    }
+}
+
+impl WorkerPool {
+    pub fn start(
+        backend: Arc<dyn ExecutionBackend>,
+        worker_count: usize,
+        queue_capacity: usize,
+    ) -> RuntimeResult<Self> {
+        if worker_count == 0 || queue_capacity == 0 {
+            return Err(RuntimeError::InvalidContract(
+                "worker count and queue capacity must be non-zero".into(),
+            ));
+        }
+
+        let (sender, receiver) = mpsc::channel(queue_capacity);
+        let shutdown = CancellationToken::new();
+        let supervisor_token = shutdown.clone();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let supervisor = tokio::spawn(async move {
+            supervise_workers(backend, receiver, supervisor_token, worker_count).await;
+        });
+
+        Ok(Self {
+            inner: Arc::new(PoolInner {
+                sender,
+                shutdown,
+                supervisor: Mutex::new(Some(supervisor)),
+            }),
+        })
+    }
+
+    pub async fn submit(&self, contract: JobContract) -> RuntimeResult<ExecutionHandle> {
+        contract.validate()?;
+        if self.inner.shutdown.is_cancelled() {
+            return Err(RuntimeError::InvalidContract("worker pool is shutting down".into()));
+        }
+
+        let cancellation = self.inner.shutdown.child_token();
+        let (response, receiver) = oneshot::channel();
+        let queued = QueuedExecution {
+            request: ExecutionRequest { contract, attempt_id: Uuid::new_v4() },
+            cancellation: cancellation.clone(),
+            response,
+        };
+
+        tokio::select! {
+            _ = self.inner.shutdown.cancelled() => {
+                Err(RuntimeError::InvalidContract("worker pool is shutting down".into()))
+            }
+            result = self.inner.sender.send(queued) => {
+                result.map_err(|_| RuntimeError::InvalidContract("worker pool is unavailable".into()))?;
+                Ok(ExecutionHandle { response: receiver, cancellation })
+            }
+        }
+    }
+
+    /// Stop accepting work, cancel active executions and await worker termination.
+    pub async fn shutdown(&self) {
+        self.inner.shutdown.cancel();
+        if let Some(supervisor) = self.inner.supervisor.lock().await.take() {
+            let _ = supervisor.await;
+        }
+    }
+}
+
+async fn supervise_workers(
+    backend: Arc<dyn ExecutionBackend>,
+    receiver: Arc<Mutex<mpsc::Receiver<QueuedExecution>>>,
+    shutdown: CancellationToken,
+    worker_count: usize,
+) {
+    let mut workers = JoinSet::new();
+    for worker_id in 0..worker_count {
+        spawn_worker(&mut workers, worker_id, Arc::clone(&backend), Arc::clone(&receiver), shutdown.clone());
+    }
+
+    while !shutdown.is_cancelled() {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            completed = workers.join_next() => {
+                match completed {
+                    // A normal return means the queue was closed. Do not spin up
+                    // replacement workers against a permanently closed receiver.
+                    Some(Ok(())) => break,
+                    // Recover pool capacity if an individual worker task panics.
+                    Some(Err(_)) if !shutdown.is_cancelled() => {
+                        let next_id = worker_count + workers.len();
+                        spawn_worker(&mut workers, next_id, Arc::clone(&backend), Arc::clone(&receiver), shutdown.clone());
+                    }
+                    Some(Err(_)) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+
+    shutdown.cancel();
+    while workers.join_next().await.is_some() {}
+}
+
+fn spawn_worker(
+    workers: &mut JoinSet<()>,
+    worker_id: usize,
+    backend: Arc<dyn ExecutionBackend>,
+    receiver: Arc<Mutex<mpsc::Receiver<QueuedExecution>>>,
+    shutdown: CancellationToken,
+) {
+    workers.spawn(async move {
+        worker_loop(worker_id, backend, receiver, shutdown).await;
+    });
+}
+
+async fn worker_loop(
+    _worker_id: usize,
+    backend: Arc<dyn ExecutionBackend>,
+    receiver: Arc<Mutex<mpsc::Receiver<QueuedExecution>>>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let queued = {
+            let mut receiver = receiver.lock().await;
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                item = receiver.recv() => item,
+            }
+        };
+        let Some(queued) = queued else { return; };
+
+        if queued.cancellation.is_cancelled() || shutdown.is_cancelled() {
+            let _ = queued.response.send(Err(ExecutionError::Cancelled));
+            continue;
+        }
+
+        let timeout = Duration::from_millis(queued.request.contract.budget.max_wall_time_ms);
+        let context = ExecutionContext { cancellation: queued.cancellation.clone() };
+        let result = tokio::select! {
+            _ = shutdown.cancelled() => {
+                queued.cancellation.cancel();
+                Err(ExecutionError::Cancelled)
+            }
+            _ = queued.cancellation.cancelled() => Err(ExecutionError::Cancelled),
+            result = time::timeout(timeout, backend.execute(queued.request.clone(), context)) => {
+                match result {
+                    Ok(result) => result.and_then(|output| {
+                        if output.bytes.len() as u64 > queued.request.contract.budget.max_storage_bytes {
+                            Err(ExecutionError::OutputLimitExceeded)
+                        } else {
+                            Ok(output)
+                        }
+                    }),
+                    Err(_) => {
+                        queued.cancellation.cancel();
+                        Err(ExecutionError::TimedOut)
+                    }
+                }
+            }
+        };
+        let _ = queued.response.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{
+        AcceptanceCriterion, CommitMode, CriterionKind, FilesystemIsolation,
+        IsolationPolicy, NetworkIsolation, ResourceBudget, Trigger,
+    };
+    use std::collections::BTreeMap;
+
+    struct EchoBackend;
+
+    #[async_trait]
+    impl ExecutionBackend for EchoBackend {
+        async fn execute(
+            &self,
+            request: ExecutionRequest,
+            _context: ExecutionContext,
+        ) -> Result<ExecutionOutput, ExecutionError> {
+            Ok(ExecutionOutput {
+                bytes: request.contract.description.into_bytes(),
+                media_type: "text/plain".into(),
+            })
+        }
+    }
+
+    struct WaitingBackend;
+
+    #[async_trait]
+    impl ExecutionBackend for WaitingBackend {
+        async fn execute(
+            &self,
+            _request: ExecutionRequest,
+            context: ExecutionContext,
+        ) -> Result<ExecutionOutput, ExecutionError> {
+            context.cancelled().await;
+            Err(ExecutionError::Cancelled)
+        }
+    }
+
+    fn contract(max_wall_time_ms: u64, max_storage_bytes: u64) -> JobContract {
+        JobContract {
+            schema_version: 1,
+            job_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            tenant_id: "test".into(),
+            created_at_ms: 1,
+            expires_at_ms: None,
+            description: "bounded worker test".into(),
+            desired_outcome: serde_json::json!({}),
+            plugin_id: "test".into(),
+            plugin_version: "1".into(),
+            trigger: Trigger::Immediate,
+            budget: ResourceBudget {
+                max_wall_time_ms,
+                max_cpu_time_ms: max_wall_time_ms,
+                max_memory_bytes: 1024,
+                max_storage_bytes,
+                max_network_bytes: 0,
+                max_tokens: 0,
+                max_processes: 1,
+                max_concurrent_children: 0,
+                max_retries: 0,
+            },
+            isolation: IsolationPolicy {
+                filesystem: FilesystemIsolation::Ephemeral,
+                network: NetworkIsolation::Deny,
+                allow_production_writes: false,
+            },
+            max_attempts: 1,
+            criteria: vec![AcceptanceCriterion {
+                id: "output".into(),
+                kind: CriterionKind::ArtifactIntegrity,
+                configuration: serde_json::json!({}),
+                required: true,
+            }],
+            commit_mode: CommitMode::Never,
+            target: "test".into(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_pool_executes_with_bounded_output() {
+        let pool = WorkerPool::start(Arc::new(EchoBackend), 2, 4).unwrap();
+        let handle = pool.submit(contract(1_000, 128)).await.unwrap();
+        let output = handle.result().await.unwrap();
+        assert_eq!(output.bytes, b"bounded worker test");
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worker_pool_rejects_output_over_budget() {
+        let pool = WorkerPool::start(Arc::new(EchoBackend), 1, 1).unwrap();
+        let handle = pool.submit(contract(1_000, 2)).await.unwrap();
+        assert_eq!(handle.result().await.unwrap_err(), ExecutionError::OutputLimitExceeded);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worker_pool_cancellation_reaches_backend() {
+        let pool = WorkerPool::start(Arc::new(WaitingBackend), 1, 2).unwrap();
+        let handle = pool.submit(contract(10_000, 128)).await.unwrap();
+        handle.cancel();
+        assert_eq!(handle.result().await.unwrap_err(), ExecutionError::Cancelled);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worker_pool_enforces_wall_time_budget() {
+        let pool = WorkerPool::start(Arc::new(WaitingBackend), 1, 1).unwrap();
+        let handle = pool.submit(contract(10, 128)).await.unwrap();
+        assert_eq!(handle.result().await.unwrap_err(), ExecutionError::TimedOut);
+        pool.shutdown().await;
+    }
+
+    #[test]
+    fn worker_pool_requires_finite_capacity() {
+        assert!(WorkerPool::start(Arc::new(EchoBackend), 0, 1).is_err());
+        assert!(WorkerPool::start(Arc::new(EchoBackend), 1, 0).is_err());
+    }
+}
