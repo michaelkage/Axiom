@@ -433,6 +433,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_cancels_in_flight_work_and_joins_workers() {
+        let pool = WorkerPool::start(Arc::new(WaitingBackend), 1, 1).unwrap();
+        let handle = pool.submit(contract(10_000, 128)).await.unwrap();
+        pool.shutdown().await;
+        assert_eq!(handle.result().await.unwrap_err(), ExecutionError::Cancelled);
+    }
+
+    #[tokio::test]
     async fn worker_pool_restarts_a_panicked_worker() {
         let backend = Arc::new(PanicOnceBackend(std::sync::atomic::AtomicBool::new(false)));
         let pool = WorkerPool::start(backend, 1, 2).unwrap();
