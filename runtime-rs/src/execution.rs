@@ -107,11 +107,16 @@ impl WorkerPool {
         worker_count: usize,
         queue_capacity: usize,
     ) -> RuntimeResult<Self> {
-        if worker_count == 0 || queue_capacity == 0 {
+        if worker_count == 0 || queue_capacity == 0
+            || worker_count > 1024 || queue_capacity > 65_536
+        {
             return Err(RuntimeError::InvalidContract(
-                "worker count and queue capacity must be non-zero".into(),
+                "worker count must be 1..=1024 and queue capacity 1..=65536".into(),
             ));
         }
+        tokio::runtime::Handle::try_current().map_err(|_| {
+            RuntimeError::InvalidContract("worker pool must start inside a Tokio runtime".into())
+        })?;
 
         let (sender, receiver) = mpsc::channel(queue_capacity);
         let shutdown = CancellationToken::new();
@@ -158,7 +163,8 @@ impl WorkerPool {
     /// Stop accepting work, cancel active executions and await worker termination.
     pub async fn shutdown(&self) {
         self.inner.shutdown.cancel();
-        if let Some(supervisor) = self.inner.supervisor.lock().await.take() {
+        let supervisor = { self.inner.supervisor.lock().await.take() };
+        if let Some(supervisor) = supervisor {
             let _ = supervisor.await;
         }
     }
