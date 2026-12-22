@@ -45,6 +45,8 @@ pub enum ExecutionError {
     Backend(String),
     #[error("worker pool is shutting down")]
     ShuttingDown,
+    #[error("worker task terminated before returning a result")]
+    WorkerFailed,
 }
 
 #[derive(Clone)]
@@ -108,7 +110,11 @@ impl ExecutionHandle {
     }
 
     pub async fn result(self) -> Result<ExecutionOutput, ExecutionError> {
-        self.response.await.unwrap_or(Err(ExecutionError::ShuttingDown))
+        match self.response.await {
+            Ok(result) => result,
+            Err(_) if self.cancellation.is_cancelled() => Err(ExecutionError::Cancelled),
+            Err(_) => Err(ExecutionError::WorkerFailed),
+        }
     }
 }
 
@@ -432,7 +438,7 @@ mod tests {
         let pool = WorkerPool::start(backend, 1, 2).unwrap();
 
         let first = pool.submit(contract(1_000, 128)).await.unwrap();
-        assert_eq!(first.result().await.unwrap_err(), ExecutionError::ShuttingDown);
+        assert_eq!(first.result().await.unwrap_err(), ExecutionError::WorkerFailed);
 
         let second = pool.submit(contract(1_000, 128)).await.unwrap();
         assert_eq!(second.result().await.unwrap().size_bytes, b"bounded worker test".len() as u64);
