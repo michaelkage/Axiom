@@ -660,6 +660,24 @@ mod tests {
     }
 
     #[test]
+    fn crash_recovery_expires_jobs_past_their_contract_deadline() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let mut job = contract();
+        job.expires_at_ms = Some(110);
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        let _lease = store.acquire_lease(job.job_id, "worker-a", 104, 10_000).unwrap().unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::SandboxCreating, 105, "worker-a").unwrap();
+        store.transition(job.job_id, snapshot.sequence, JobState::Executing, 106, "worker-a").unwrap();
+
+        store.recover_expired_leases(110).unwrap();
+        assert_eq!(store.get(job.job_id).unwrap().unwrap().state, JobState::Expired);
+        store.verify_ledger(job.job_id).unwrap();
+    }
+
+    #[test]
     fn artifact_binding_requires_current_unexpired_fenced_attempt() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
         let job = contract();
