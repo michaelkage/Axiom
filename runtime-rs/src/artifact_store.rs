@@ -31,6 +31,12 @@ impl FileArtifactStore {
         if !root.is_dir() {
             return Err(RuntimeError::InvalidContract("artifact root must be a directory".into()));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .map_err(|e| RuntimeError::Integrity(format!("artifact root permission hardening failed: {e}")))?;
+        }
         Ok(Self { root })
     }
 
@@ -49,7 +55,7 @@ impl FileArtifactStore {
         }
         store.validate_lease(lease, now_ms)?;
         let temporary = self.root.join(format!(".{}.part", Uuid::new_v4()));
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)
+        let file = create_private_temp(&temporary)
             .map_err(|e| RuntimeError::Integrity(format!("artifact temporary file creation failed: {e}")))?;
         let result = self.write_and_publish(
             store, lease, &mut reader, file, &temporary,
@@ -179,6 +185,17 @@ impl FileArtifactStore {
         crate::artifacts::verify_artifact(manifest, &bytes)?;
         Ok(bytes)
     }
+}
+
+fn create_private_temp(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 fn unix_time_ms() -> RuntimeResult<i64> {
