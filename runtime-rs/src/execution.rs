@@ -86,6 +86,7 @@ struct QueuedExecution {
     request: ExecutionRequest,
     cancellation: CancellationToken,
     response: oneshot::Sender<Result<ExecutionOutput, ExecutionError>>,
+    lease_lost: Option<CancellationToken>,
 }
 
 struct PoolInner {
@@ -164,8 +165,40 @@ impl WorkerPool {
             request: ExecutionRequest { contract, attempt_id: Uuid::new_v4() },
             cancellation: cancellation.clone(),
             response,
+            lease_lost: None,
         };
 
+        tokio::select! {
+            _ = self.inner.shutdown.cancelled() => {
+                Err(RuntimeError::InvalidContract("worker pool is shutting down".into()))
+            }
+            result = self.inner.sender.send(queued) => {
+                result.map_err(|_| RuntimeError::InvalidContract("worker pool is unavailable".into()))?;
+                Ok(ExecutionHandle { response: receiver, cancellation })
+            }
+        }
+    }
+
+    /// Submit work under an externally supervised durable lease. Lease loss
+    /// cancels the backend context and fails the request closed.
+    pub async fn submit_leased(
+        &self,
+        contract: JobContract,
+        attempt_id: Uuid,
+        lease_lost: CancellationToken,
+    ) -> RuntimeResult<ExecutionHandle> {
+        contract.validate()?;
+        if self.inner.shutdown.is_cancelled() || lease_lost.is_cancelled() {
+            return Err(RuntimeError::LeaseLost);
+        }
+        let cancellation = self.inner.shutdown.child_token();
+        let (response, receiver) = oneshot::channel();
+        let queued = QueuedExecution {
+            request: ExecutionRequest { contract, attempt_id },
+            cancellation: cancellation.clone(),
+            response,
+            lease_lost: Some(lease_lost),
+        };
         tokio::select! {
             _ = self.inner.shutdown.cancelled() => {
                 Err(RuntimeError::InvalidContract("worker pool is shutting down".into()))
@@ -266,6 +299,15 @@ async fn worker_loop(
                 Err(ExecutionError::Cancelled)
             }
             _ = queued.cancellation.cancelled() => Err(ExecutionError::Cancelled),
+            _ = async {
+                match &queued.lease_lost {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                queued.cancellation.cancel();
+                Err(ExecutionError::Cancelled)
+            },
             result = time::timeout(timeout, backend.execute(queued.request.clone(), context)) => {
                 match result {
                     Ok(result) => result.and_then(|output| {
