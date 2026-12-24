@@ -313,6 +313,33 @@ impl JobStore {
         Ok(())
     }
 
+    /// Verify that an output receipt was durably persisted and bound to this
+    /// still-current lease. The digest is the raw 64-character SHA-256 hex value.
+    pub fn verify_artifact_binding(
+        &self, lease: &Lease, digest: &str, size_bytes: u64, media_type: &str, now_ms: i64,
+    ) -> RuntimeResult<()> {
+        let connection = self.connection.lock()
+            .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let valid: bool = connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM artifact_bindings b
+                JOIN artifacts a ON a.digest=b.digest
+                JOIN leases l ON l.job_id=b.job_id
+                JOIN jobs j ON j.job_id=b.job_id
+                WHERE b.job_id=?1 AND b.attempt_id=?2 AND b.fencing_token=?3
+                  AND b.digest=?4 AND a.size_bytes=?5 AND a.media_type=?6
+                  AND l.lease_id=?7 AND l.worker_id=?8 AND l.fencing_token=?3
+                  AND l.expires_at_ms>?9 AND j.current_attempt=?2
+                  AND (j.expires_at_ms IS NULL OR j.expires_at_ms>?9)
+            )",
+            params![lease.job_id.to_string(), lease.attempt_id.to_string(), lease.fencing_token,
+                digest, size_bytes as i64, media_type, lease.lease_id.to_string(),
+                lease.worker_id, now_ms],
+            |row| row.get(0),
+        )?;
+        if valid { Ok(()) } else { Err(RuntimeError::LeaseLost) }
+    }
+
     /// Recover attempts whose persisted lease expired while the process was down.
     /// Rows are retained so the next acquisition increments the fencing token.
     pub fn recover_expired_leases(&self, now_ms: i64) -> RuntimeResult<Vec<Lease>> {
