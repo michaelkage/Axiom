@@ -422,18 +422,25 @@ impl JobStore {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut statement = tx.prepare(
             "SELECT l.job_id,l.attempt_id,l.lease_id,l.worker_id,l.fencing_token,l.expires_at_ms,
-                    j.state,j.contract_hash,j.sequence
+                    j.state,j.contract_hash,j.sequence,j.contract_json
              FROM leases l JOIN jobs j ON j.job_id=l.job_id
              WHERE l.expires_at_ms<=?1 AND j.state IN ('SANDBOX_CREATING','EXECUTING')"
         )?;
         let rows = statement.query_map(params![now_ms], |r| Ok((
             r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
             r.get::<_,String>(3)?, r.get::<_,u64>(4)?, r.get::<_,i64>(5)?,
-            r.get::<_,String>(6)?, r.get::<_,String>(7)?, r.get::<_,u64>(8)?
+            r.get::<_,String>(6)?, r.get::<_,String>(7)?, r.get::<_,u64>(8)?,
+            r.get::<_,String>(9)?
         )))?;
         let mut expired = Vec::new();
         for row in rows {
-            let (job, attempt, lease_id, worker, fence, expiry, state, contract_hash, sequence) = row?;
+            let (job, attempt, lease_id, worker, fence, expiry, state, contract_hash, sequence, contract_json) = row?;
+            let contract: JobContract = serde_json::from_str(&contract_json)?;
+            let recovery_state = if fence >= u64::from(contract.max_attempts) {
+                JobState::Quarantined
+            } else {
+                JobState::RetryWait
+            };
             let job_id = Uuid::parse_str(&job).map_err(|e| RuntimeError::Integrity(e.to_string()))?;
             let lease = Lease {
                 job_id,
@@ -444,15 +451,16 @@ impl JobStore {
             let previous = self.last_event_hash(&tx, job_id)?;
             let next_sequence = sequence + 1;
             let payload = serde_json::to_vec(&serde_json::json!({
-                "from": state, "to": "RETRY_WAIT", "reason": "LEASE_EXPIRED",
-                "attempt_id": lease.attempt_id, "fencing_token": fence
+                "from": state, "to": recovery_state, "reason": "LEASE_EXPIRED",
+                "attempt_id": lease.attempt_id, "fencing_token": fence,
+                "max_attempts": contract.max_attempts
             }))?;
             let event = self.make_event(job_id, next_sequence, "ATTEMPT_RECOVERED", now_ms,
                 "recovery", &contract_hash, previous, &payload)?;
             tx.execute(
-                "UPDATE jobs SET state='RETRY_WAIT',sequence=?1,current_attempt=NULL
-                 WHERE job_id=?2 AND sequence=?3 AND state IN ('SANDBOX_CREATING','EXECUTING')",
-                params![next_sequence, job_id.to_string(), sequence],
+                "UPDATE jobs SET state=?1,sequence=?2,current_attempt=NULL
+                 WHERE job_id=?3 AND sequence=?4 AND state IN ('SANDBOX_CREATING','EXECUTING')",
+                params![recovery_state.as_str(), next_sequence, job_id.to_string(), sequence],
             )?;
             tx.execute("INSERT INTO events(job_id,sequence,event_json) VALUES(?1,?2,?3)",
                 params![job_id.to_string(), next_sequence, serde_json::to_string(&event)?])?;
