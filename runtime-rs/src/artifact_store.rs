@@ -10,6 +10,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use sha2::{Digest, Sha256};
@@ -127,6 +128,42 @@ impl FileArtifactStore {
             size_bytes: total,
             created_at_ms: now_ms,
         })
+    }
+
+    /// Remove unreferenced blobs and abandoned temporary files older than the
+    /// caller-supplied grace period. Choose a grace period longer than the
+    /// maximum expected upload duration so active writers are never collected.
+    pub fn collect_orphans(&self, store: &JobStore, grace: Duration) -> RuntimeResult<usize> {
+        let committed = store.artifact_digests()?;
+        let cutoff = SystemTime::now().checked_sub(grace)
+            .ok_or_else(|| RuntimeError::InvalidContract("artifact GC grace period is too large".into()))?;
+        let mut removed = 0usize;
+        for entry in fs::read_dir(&self.root)
+            .map_err(|e| RuntimeError::Integrity(format!("artifact directory scan failed: {e}")))? {
+            let entry = entry.map_err(|e| RuntimeError::Integrity(format!("artifact directory entry failed: {e}")))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let metadata = entry.file_type()
+                .map_err(|e| RuntimeError::Integrity(format!("artifact file type lookup failed: {e}")))?;
+            if !metadata.is_file() { continue; }
+            let is_temp = name.starts_with('.') && name.ends_with(".part");
+            let is_digest = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
+            if !is_temp && !is_digest { continue; }
+            if is_digest && committed.contains(&name) { continue; }
+            let modified = entry.metadata()
+                .and_then(|metadata| metadata.modified())
+                .map_err(|e| RuntimeError::Integrity(format!("artifact modification time unavailable: {e}")))?;
+            if modified <= cutoff {
+                fs::remove_file(entry.path())
+                    .map_err(|e| RuntimeError::Integrity(format!("orphan artifact removal failed: {e}")))?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            File::open(&self.root)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|e| RuntimeError::Integrity(format!("artifact GC directory fsync failed: {e}")))?;
+        }
+        Ok(removed)
     }
 
     pub fn read_verified(&self, manifest: &ArtifactManifest) -> RuntimeResult<Vec<u8>> {
