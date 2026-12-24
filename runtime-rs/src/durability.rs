@@ -86,13 +86,26 @@ impl LeaseSupervisor {
             lease.attempt_id,
             supervisor.lease_lost(),
         ).await;
-        let result = match submitted {
+        let mut result = match submitted {
             Ok(handle) => handle.result().await,
             Err(error) => {
                 supervisor.finish().await?;
                 return Err(error);
             }
         };
+        if let Ok(output) = &result {
+            let store_for_check = Arc::clone(&supervisor.store);
+            let lease_for_check = lease.clone();
+            let digest = output.digest.clone();
+            let size = output.size_bytes;
+            let media_type = output.media_type.clone();
+            let now = unix_time_ms()?;
+            tokio::task::spawn_blocking(move || {
+                store_for_check.verify_artifact_binding(
+                    &lease_for_check, &digest, size, &media_type, now,
+                )
+            }).await.map_err(|e| RuntimeError::Integrity(format!("artifact receipt verification task failed: {e}")))??;
+        }
         supervisor.finish().await?;
         Ok(result)
     }
