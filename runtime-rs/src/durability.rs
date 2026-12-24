@@ -378,7 +378,7 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_keeps_long_execution_lease_alive() {
-        let (store, lease) = store_with_lease();
+        let (store, lease, _) = store_with_lease();
         let supervisor = LeaseSupervisor::start(Arc::clone(&store), lease.clone(), 300).unwrap();
         tokio::time::sleep(Duration::from_millis(650)).await;
         store.validate_lease(&lease, unix_time_ms().unwrap()).unwrap();
