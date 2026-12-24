@@ -402,6 +402,18 @@ impl JobStore {
         if valid { Ok(()) } else { Err(RuntimeError::LeaseLost) }
     }
 
+    /// List content digests committed in the same transaction as their attempt
+    /// bindings. Files absent from this set are safe candidates for delayed GC.
+    pub fn artifact_digests(&self) -> RuntimeResult<std::collections::HashSet<String>> {
+        let connection = self.connection.lock()
+            .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let mut statement = connection.prepare("SELECT digest FROM artifacts ORDER BY digest")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut digests = std::collections::HashSet::new();
+        for row in rows { digests.insert(row?); }
+        Ok(digests)
+    }
+
     /// Recover attempts whose persisted lease expired while the process was down.
     /// Rows are retained so the next acquisition increments the fencing token.
     pub fn recover_expired_leases(&self, now_ms: i64) -> RuntimeResult<Vec<Lease>> {
