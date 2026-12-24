@@ -150,3 +150,95 @@ fn unix_time_ms() -> RuntimeResult<i64> {
     i64::try_from(duration.as_millis())
         .map_err(|_| RuntimeError::Integrity("system timestamp overflow".into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{
+        AcceptanceCriterion, CommitMode, CriterionKind, FilesystemIsolation, IsolationPolicy,
+        JobContract, NetworkIsolation, ResourceBudget, Trigger,
+    };
+    use crate::state::JobState;
+    use std::collections::BTreeMap;
+
+    fn test_contract(now: i64) -> JobContract {
+        JobContract {
+            schema_version: 1,
+            job_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            tenant_id: "test".into(),
+            created_at_ms: now,
+            expires_at_ms: None,
+            description: "artifact persistence test".into(),
+            desired_outcome: serde_json::json!({"artifact": true}),
+            plugin_id: "test.plugin".into(),
+            plugin_version: "1".into(),
+            trigger: Trigger::Immediate,
+            budget: ResourceBudget {
+                max_wall_time_ms: 30_000, max_cpu_time_ms: 30_000,
+                max_memory_bytes: 1024 * 1024, max_storage_bytes: 1024 * 1024,
+                max_network_bytes: 0, max_tokens: 0, max_processes: 1,
+                max_concurrent_children: 0, max_retries: 0,
+            },
+            isolation: IsolationPolicy {
+                filesystem: FilesystemIsolation::Ephemeral,
+                network: NetworkIsolation::Deny,
+                allow_production_writes: false,
+            },
+            max_attempts: 1,
+            criteria: vec![AcceptanceCriterion {
+                id: "integrity".into(), kind: CriterionKind::ArtifactIntegrity,
+                configuration: serde_json::json!({}), required: true,
+            }],
+            commit_mode: CommitMode::Never,
+            target: "test".into(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn streams_artifact_to_content_addressed_storage_and_binds_attempt() {
+        let now = unix_time_ms().unwrap();
+        let store = Arc::new(JobStore::open_in_memory(vec![7; 32]).unwrap());
+        let contract = test_contract(now);
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "artifact-test", now + 4, 60_000).unwrap().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = FileArtifactStore::open(directory.path()).unwrap();
+        let payload = b"durable artifact payload";
+        let manifest = artifacts.persist(
+            &store, &lease, &payload[..], "snapshot-test".into(), "text/plain".into(),
+            1024, now + 5,
+        ).unwrap();
+
+        assert_eq!(artifacts.read_verified(&manifest).unwrap(), payload);
+        let digest = manifest.artifact_digest.strip_prefix("sha256:").unwrap();
+        store.verify_artifact_binding(
+            &lease, digest, payload.len() as u64, "text/plain", unix_time_ms().unwrap(),
+        ).unwrap();
+    }
+
+    #[test]
+    fn rejects_artifact_stream_over_budget_without_publishing_receipt() {
+        let now = unix_time_ms().unwrap();
+        let store = Arc::new(JobStore::open_in_memory(vec![8; 32]).unwrap());
+        let contract = test_contract(now);
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "artifact-test", now + 4, 60_000).unwrap().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = FileArtifactStore::open(directory.path()).unwrap();
+        assert!(artifacts.persist(
+            &store, &lease, &b"larger than limit"[..], "snapshot-test".into(),
+            "text/plain".into(), 2, now + 5,
+        ).is_err());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+}
