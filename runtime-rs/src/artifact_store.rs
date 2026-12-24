@@ -51,7 +51,7 @@ impl FileArtifactStore {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)
             .map_err(|e| RuntimeError::Integrity(format!("artifact temporary file creation failed: {e}")))?;
         let result = self.write_and_publish(
-            store, lease, &mut reader, &mut file, &temporary,
+            store, lease, &mut reader, file, &temporary,
             snapshot_id, media_type, max_bytes, now_ms,
         );
         if result.is_err() {
@@ -65,7 +65,7 @@ impl FileArtifactStore {
         store: &Arc<JobStore>,
         lease: &Lease,
         reader: &mut R,
-        file: &mut File,
+        mut file: File,
         temporary: &Path,
         snapshot_id: String,
         media_type: String,
@@ -90,6 +90,7 @@ impl FileArtifactStore {
             hasher.update(&buffer[..read]);
         }
         file.sync_all().map_err(|e| RuntimeError::Integrity(format!("artifact fsync failed: {e}")))?;
+        drop(file);
         let hex_digest = hex::encode(hasher.finalize());
         let final_path = self.root.join(&hex_digest);
         match fs::rename(temporary, &final_path) {
