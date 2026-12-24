@@ -142,12 +142,18 @@ impl LeaseSupervisor {
             let sealed = transition_current(
                 Arc::clone(&store), lease.clone(), JobState::OutputSealed, "worker",
             ).await;
+            if sealed.is_err() {
+                let _ = quarantine_attempt(Arc::clone(&store), lease.clone()).await;
+            }
             let release = supervisor.finish().await;
             sealed?;
             release?;
             return Ok(result);
         }
 
+        if matches!(&verification, Err(error) if !matches!(error, RuntimeError::LeaseLost)) {
+            let _ = quarantine_attempt(Arc::clone(&store), lease.clone()).await;
+        }
         let release = supervisor.finish().await;
         verification?;
         release?;
@@ -215,6 +221,14 @@ async fn transition_current(
         let current = store.get(lease.job_id)?.ok_or(RuntimeError::JobNotFound)?;
         store.transition_for_lease(&lease, current.sequence, next, now, actor)
     }).await.map_err(|e| RuntimeError::Integrity(format!("fenced state transition task failed: {e}")))?
+}
+
+async fn quarantine_attempt(store: Arc<JobStore>, lease: Lease) -> RuntimeResult<()> {
+    let current = fetch_snapshot(Arc::clone(&store), lease.job_id).await?;
+    if matches!(current.state, JobState::SandboxCreating | JobState::Executing) {
+        transition_current(store, lease, JobState::Quarantined, "runtime-integrity").await?;
+    }
+    Ok(())
 }
 
 async fn settle_failed_attempt(
