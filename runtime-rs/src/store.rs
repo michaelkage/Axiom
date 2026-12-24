@@ -422,7 +422,7 @@ impl JobStore {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut statement = tx.prepare(
             "SELECT l.job_id,l.attempt_id,l.lease_id,l.worker_id,l.fencing_token,l.expires_at_ms,
-                    j.state,j.contract_hash,j.sequence,j.contract_json
+                    j.state,j.contract_hash,j.sequence,j.contract_json,j.expires_at_ms
              FROM leases l JOIN jobs j ON j.job_id=l.job_id
              WHERE l.expires_at_ms<=?1 AND j.state IN ('SANDBOX_CREATING','EXECUTING')"
         )?;
@@ -430,16 +430,18 @@ impl JobStore {
             r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
             r.get::<_,String>(3)?, r.get::<_,u64>(4)?, r.get::<_,i64>(5)?,
             r.get::<_,String>(6)?, r.get::<_,String>(7)?, r.get::<_,u64>(8)?,
-            r.get::<_,String>(9)?
+            r.get::<_,String>(9)?, r.get::<_,Option<i64>>(10)?
         )))?;
         let mut candidates = Vec::new();
         for row in rows { candidates.push(row?); }
         drop(statement);
 
         let mut expired = Vec::new();
-        for (job, attempt, lease_id, worker, fence, expiry, state, contract_hash, sequence, contract_json) in candidates {
+        for (job, attempt, lease_id, worker, fence, expiry, state, contract_hash, sequence, contract_json, job_expiry) in candidates {
             let contract: JobContract = serde_json::from_str(&contract_json)?;
-            let recovery_state = if fence >= u64::from(contract.max_attempts) {
+            let recovery_state = if job_expiry.is_some_and(|expiry| expiry <= now_ms) {
+                JobState::Expired
+            } else if fence >= u64::from(contract.max_attempts) {
                 JobState::Quarantined
             } else {
                 JobState::RetryWait
