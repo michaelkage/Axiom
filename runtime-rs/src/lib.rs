@@ -5,10 +5,12 @@
 
 pub mod approval;
 pub mod artifacts;
+pub mod artifact_store;
 pub mod commit;
 pub mod checkpoint;
 pub mod contract;
 pub mod error;
+pub mod durability;
 pub mod execution;
 pub mod ledger;
 pub mod sandbox;
