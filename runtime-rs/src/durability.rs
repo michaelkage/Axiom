@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     contract::JobContract,
     execution::{ExecutionError, ExecutionOutput, WorkerPool},
-    store::{JobStore, Lease},
+    state::JobState,
+    store::{JobSnapshot, JobStore, Lease},
     RuntimeError, RuntimeResult,
 };
 
@@ -67,9 +68,10 @@ impl LeaseSupervisor {
         Ok(Self { store, lease, ttl_ms, lost, stop, task: Some(task) })
     }
 
-    /// Run a contract using the lease's attempt identity. The returned outer
-    /// error represents lost ownership/storage failure; the inner result is the
-    /// backend execution result. Lease release is attempted on every normal path.
+    /// Run a contract under durable ownership. The backend must transition
+    /// SandboxCreating -> Executing only after its concrete sandbox is ready.
+    /// A successful backend result is accepted only after its artifact receipt
+    /// is verified and the job is fenced into OutputSealed.
     pub async fn run_leased(
         pool: &WorkerPool,
         store: Arc<JobStore>,
@@ -80,34 +82,72 @@ impl LeaseSupervisor {
         if contract.job_id != lease.job_id {
             return Err(RuntimeError::InvalidContract("lease and job contract identities differ".into()));
         }
-        let supervisor = Self::start(store, lease.clone(), ttl_ms)?;
-        let submitted = pool.submit_leased(
+        let max_attempts = contract.max_attempts;
+        let supervisor = Self::start(Arc::clone(&store), lease.clone(), ttl_ms)?;
+        let current = fetch_snapshot(Arc::clone(&store), lease.job_id).await?;
+        match current.state {
+            JobState::Admitted | JobState::RetryWait => {
+                transition_current(
+                    Arc::clone(&store), lease.clone(), JobState::SandboxCreating, "worker",
+                ).await?;
+            }
+            JobState::SandboxCreating => {}
+            other => {
+                let _ = supervisor.finish().await;
+                return Err(RuntimeError::InvalidTransition {
+                    from: other.as_str().into(), to: JobState::SandboxCreating.as_str().into(),
+                });
+            }
+        }
+
+        let submitted = pool.submit_durable(
             contract,
-            lease.attempt_id,
+            lease.clone(),
+            Arc::clone(&store),
             supervisor.lease_lost(),
         ).await;
         let result = match submitted {
             Ok(handle) => handle.result().await,
             Err(error) => {
-                supervisor.finish().await?;
+                let settlement = settle_failed_attempt(
+                    Arc::clone(&store), lease.clone(), max_attempts,
+                ).await;
+                let release = supervisor.finish().await;
+                settlement?;
+                release?;
                 return Err(error);
             }
         };
-        let verification = if let Ok(output) = &result {
-            let store_for_check = Arc::clone(&supervisor.store);
-            let lease_for_check = lease.clone();
-            let digest = output.digest.clone();
-            let size = output.size_bytes;
-            let media_type = output.media_type.clone();
-            let now = unix_time_ms()?;
-            tokio::task::spawn_blocking(move || {
-                store_for_check.verify_artifact_binding(
-                    &lease_for_check, &digest, size, &media_type, now,
-                )
-            }).await.map_err(|e| RuntimeError::Integrity(format!("artifact receipt verification task failed: {e}")))?
-        } else {
-            Ok(())
+
+        let verification = match &result {
+            Ok(output) => {
+                let store_for_check = Arc::clone(&store);
+                let lease_for_check = lease.clone();
+                let digest = output.digest.clone();
+                let size = output.size_bytes;
+                let media_type = output.media_type.clone();
+                let now = unix_time_ms()?;
+                tokio::task::spawn_blocking(move || {
+                    store_for_check.verify_artifact_binding(
+                        &lease_for_check, &digest, size, &media_type, now,
+                    )
+                }).await.map_err(|e| RuntimeError::Integrity(format!("artifact receipt verification task failed: {e}")))?
+            }
+            Err(_) => settle_failed_attempt(
+                Arc::clone(&store), lease.clone(), max_attempts,
+            ).await.map(|_| ()),
         };
+
+        if verification.is_ok() && result.is_ok() {
+            let sealed = transition_current(
+                Arc::clone(&store), lease.clone(), JobState::OutputSealed, "worker",
+            ).await;
+            let release = supervisor.finish().await;
+            sealed?;
+            release?;
+            return Ok(result);
+        }
+
         let release = supervisor.finish().await;
         verification?;
         release?;
@@ -159,6 +199,37 @@ impl Drop for LeaseSupervisor {
     fn drop(&mut self) {
         self.stop.cancel();
     }
+}
+
+async fn fetch_snapshot(store: Arc<JobStore>, job_id: uuid::Uuid) -> RuntimeResult<JobSnapshot> {
+    tokio::task::spawn_blocking(move || {
+        store.get(job_id)?.ok_or(RuntimeError::JobNotFound)
+    }).await.map_err(|e| RuntimeError::Integrity(format!("job snapshot task failed: {e}")))?
+}
+
+async fn transition_current(
+    store: Arc<JobStore>, lease: Lease, next: JobState, actor: &'static str,
+) -> RuntimeResult<JobSnapshot> {
+    let now = unix_time_ms()?;
+    tokio::task::spawn_blocking(move || {
+        let current = store.get(lease.job_id)?.ok_or(RuntimeError::JobNotFound)?;
+        store.transition_for_lease(&lease, current.sequence, next, now, actor)
+    }).await.map_err(|e| RuntimeError::Integrity(format!("fenced state transition task failed: {e}")))?
+}
+
+async fn settle_failed_attempt(
+    store: Arc<JobStore>, lease: Lease, max_attempts: u32,
+) -> RuntimeResult<()> {
+    let current = fetch_snapshot(Arc::clone(&store), lease.job_id).await?;
+    if matches!(current.state, JobState::SandboxCreating | JobState::Executing) {
+        let next = if lease.fencing_token >= u64::from(max_attempts) {
+            JobState::Quarantined
+        } else {
+            JobState::RetryWait
+        };
+        transition_current(store, lease, next, "worker").await?;
+    }
+    Ok(())
 }
 
 fn unix_time_ms() -> RuntimeResult<i64> {
