@@ -260,6 +260,22 @@ mod tests {
     }
 
     #[test]
+    fn garbage_collector_removes_only_old_unreferenced_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = FileArtifactStore::open(directory.path()).unwrap();
+        let store = JobStore::open_in_memory(vec![5; 32]).unwrap();
+        let orphan_digest = "d".repeat(64);
+        std::fs::write(directory.path().join(&orphan_digest), b"orphan").unwrap();
+        std::fs::write(directory.path().join(".abandoned.part"), b"partial").unwrap();
+        std::fs::write(directory.path().join("keep.txt"), b"unmanaged").unwrap();
+
+        assert_eq!(artifacts.collect_orphans(&store, Duration::ZERO).unwrap(), 2);
+        assert!(!directory.path().join(orphan_digest).exists());
+        assert!(!directory.path().join(".abandoned.part").exists());
+        assert!(directory.path().join("keep.txt").exists());
+    }
+
+    #[test]
     fn rejects_artifact_stream_over_budget_without_publishing_receipt() {
         let now = unix_time_ms().unwrap();
         let store = Arc::new(JobStore::open_in_memory(vec![8; 32]).unwrap());
