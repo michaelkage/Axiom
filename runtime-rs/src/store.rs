@@ -82,7 +82,16 @@ impl JobStore {
             CREATE TABLE IF NOT EXISTS artifacts (
                 digest TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL,
                 media_type TEXT NOT NULL, created_at_ms INTEGER NOT NULL
-            );"
+            );
+            CREATE TABLE IF NOT EXISTS artifact_bindings (
+                job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                attempt_id TEXT NOT NULL,
+                fencing_token INTEGER NOT NULL,
+                digest TEXT NOT NULL REFERENCES artifacts(digest),
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(job_id, attempt_id, digest)
+            );
+            CREATE INDEX IF NOT EXISTS artifact_bindings_job_idx ON artifact_bindings(job_id, created_at_ms);"
         )?;
         Ok(())
     }
@@ -262,6 +271,95 @@ impl JobStore {
                 lease.lease_id.to_string(), lease.worker_id, lease.fencing_token, now_ms],
         )?;
         if changed == 1 { Ok(()) } else { Err(RuntimeError::LeaseLost) }
+    }
+
+    /// Atomically binds a previously persisted content-addressed artifact to the
+    /// exact live attempt. A fenced worker cannot publish metadata for a newer attempt.
+    pub fn register_artifact(
+        &self, lease: &Lease, digest: &str, size_bytes: u64, media_type: &str, now_ms: i64,
+    ) -> RuntimeResult<()> {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || media_type.is_empty() || size_bytes > i64::MAX as u64 {
+            return Err(RuntimeError::InvalidContract("invalid artifact metadata".into()));
+        }
+        let mut connection = self.connection.lock()
+            .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases l JOIN jobs j ON j.job_id=l.job_id
+             WHERE l.job_id=?1 AND l.attempt_id=?2 AND l.lease_id=?3 AND l.worker_id=?4
+               AND l.fencing_token=?5 AND l.expires_at_ms>?6
+               AND (j.expires_at_ms IS NULL OR j.expires_at_ms>?6)
+               AND j.current_attempt=?2)",
+            params![lease.job_id.to_string(), lease.attempt_id.to_string(), lease.lease_id.to_string(),
+                lease.worker_id, lease.fencing_token, now_ms],
+            |row| row.get(0),
+        )?;
+        if !valid { return Err(RuntimeError::LeaseLost); }
+        tx.execute(
+            "INSERT INTO artifacts(digest,size_bytes,media_type,created_at_ms)
+             VALUES(?1,?2,?3,?4)
+             ON CONFLICT(digest) DO UPDATE SET
+               size_bytes=excluded.size_bytes, media_type=excluded.media_type",
+            params![digest, size_bytes as i64, media_type, now_ms],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO artifact_bindings(job_id,attempt_id,fencing_token,digest,created_at_ms)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![lease.job_id.to_string(), lease.attempt_id.to_string(),
+                lease.fencing_token, digest, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Recover attempts whose persisted lease expired while the process was down.
+    /// Rows are retained so the next acquisition increments the fencing token.
+    pub fn recover_expired_leases(&self, now_ms: i64) -> RuntimeResult<Vec<Lease>> {
+        let mut connection = self.connection.lock()
+            .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut statement = tx.prepare(
+            "SELECT l.job_id,l.attempt_id,l.lease_id,l.worker_id,l.fencing_token,l.expires_at_ms,
+                    j.state,j.contract_hash,j.sequence
+             FROM leases l JOIN jobs j ON j.job_id=l.job_id
+             WHERE l.expires_at_ms<=?1 AND j.state IN ('SANDBOX_CREATING','EXECUTING')"
+        )?;
+        let rows = statement.query_map(params![now_ms], |r| Ok((
+            r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?, r.get::<_,u64>(4)?, r.get::<_,i64>(5)?,
+            r.get::<_,String>(6)?, r.get::<_,String>(7)?, r.get::<_,u64>(8)?
+        )))?;
+        let mut expired = Vec::new();
+        for row in rows {
+            let (job, attempt, lease_id, worker, fence, expiry, state, contract_hash, sequence) = row?;
+            let job_id = Uuid::parse_str(&job).map_err(|e| RuntimeError::Integrity(e.to_string()))?;
+            let lease = Lease {
+                job_id,
+                attempt_id: Uuid::parse_str(&attempt).map_err(|e| RuntimeError::Integrity(e.to_string()))?,
+                lease_id: Uuid::parse_str(&lease_id).map_err(|e| RuntimeError::Integrity(e.to_string()))?,
+                worker_id: worker, fencing_token: fence, expires_at_ms: expiry,
+            };
+            let previous = self.last_event_hash(&tx, job_id)?;
+            let next_sequence = sequence + 1;
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "from": state, "to": "RETRY_WAIT", "reason": "LEASE_EXPIRED",
+                "attempt_id": lease.attempt_id, "fencing_token": fence
+            }))?;
+            let event = self.make_event(job_id, next_sequence, "ATTEMPT_RECOVERED", now_ms,
+                "recovery", &contract_hash, previous, &payload)?;
+            tx.execute(
+                "UPDATE jobs SET state='RETRY_WAIT',sequence=?1,current_attempt=NULL
+                 WHERE job_id=?2 AND sequence=?3 AND state IN ('SANDBOX_CREATING','EXECUTING')",
+                params![next_sequence, job_id.to_string(), sequence],
+            )?;
+            tx.execute("INSERT INTO events(job_id,sequence,event_json) VALUES(?1,?2,?3)",
+                params![job_id.to_string(), next_sequence, serde_json::to_string(&event)?])?;
+            expired.push(lease);
+        }
+        drop(statement);
+        tx.commit()?;
+        Ok(expired)
     }
 
     pub fn verify_ledger(&self, job_id: Uuid) -> RuntimeResult<()> {
