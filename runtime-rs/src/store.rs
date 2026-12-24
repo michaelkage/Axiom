@@ -496,6 +496,49 @@ mod tests {
     }
 
     #[test]
+    fn expired_execution_lease_recovers_to_retry_wait_and_advances_fence() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let job = contract();
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        let first = store.acquire_lease(job.job_id, "worker-a", 104, 10).unwrap().unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::SandboxCreating, 105, "worker-a").unwrap();
+        store.transition(job.job_id, snapshot.sequence, JobState::Executing, 106, "worker-a").unwrap();
+
+        let recovered = store.recover_expired_leases(115).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].fencing_token, first.fencing_token);
+        let snapshot = store.get(job.job_id).unwrap().unwrap();
+        assert_eq!(snapshot.state, JobState::RetryWait);
+        assert_eq!(snapshot.current_attempt, None);
+        assert!(matches!(store.validate_lease(&first, 116), Err(RuntimeError::LeaseLost)));
+
+        let next = store.acquire_lease(job.job_id, "worker-b", 116, 100).unwrap().unwrap();
+        assert!(next.fencing_token > first.fencing_token);
+        store.verify_ledger(job.job_id).unwrap();
+    }
+
+    #[test]
+    fn artifact_binding_requires_current_unexpired_fenced_attempt() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let job = contract();
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
+        store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        let first = store.acquire_lease(job.job_id, "worker-a", 104, 10).unwrap().unwrap();
+        store.register_artifact(&first, &"a".repeat(64), 12, "text/plain", 105).unwrap();
+        let second = store.acquire_lease(job.job_id, "worker-b", 115, 100).unwrap().unwrap();
+        assert!(matches!(
+            store.register_artifact(&first, &"b".repeat(64), 12, "text/plain", 116),
+            Err(RuntimeError::LeaseLost)
+        ));
+        store.register_artifact(&second, &"c".repeat(64), 12, "text/plain", 116).unwrap();
+    }
+
+    #[test]
     fn ledger_verification_detects_deleted_suffix() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
         let job = contract();
