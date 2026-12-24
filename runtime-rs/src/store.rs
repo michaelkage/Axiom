@@ -88,6 +88,7 @@ impl JobStore {
                 attempt_id TEXT NOT NULL,
                 fencing_token INTEGER NOT NULL,
                 digest TEXT NOT NULL REFERENCES artifacts(digest),
+                media_type TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL,
                 PRIMARY KEY(job_id, attempt_id, digest)
             );
@@ -273,6 +274,59 @@ impl JobStore {
         if changed == 1 { Ok(()) } else { Err(RuntimeError::LeaseLost) }
     }
 
+    /// Fenced state transition. Ownership, expiry, current attempt and sequence
+    /// are checked in the same IMMEDIATE transaction as the state mutation.
+    pub fn transition_for_lease(
+        &self, lease: &Lease, expected_sequence: u64, next: JobState,
+        now_ms: i64, actor: &str,
+    ) -> RuntimeResult<JobSnapshot> {
+        let mut connection = self.connection.lock()
+            .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (state_text, sequence, contract_hash, attempt): (String, u64, String, Option<String>) =
+            tx.query_row(
+                "SELECT state,sequence,contract_hash,current_attempt FROM jobs WHERE job_id=?1",
+                params![lease.job_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).optional()?.ok_or(RuntimeError::JobNotFound)?;
+        let owned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases l JOIN jobs j ON j.job_id=l.job_id
+             WHERE l.job_id=?1 AND l.attempt_id=?2 AND l.lease_id=?3 AND l.worker_id=?4
+               AND l.fencing_token=?5 AND l.expires_at_ms>?6
+               AND j.current_attempt=?2 AND (j.expires_at_ms IS NULL OR j.expires_at_ms>?6))",
+            params![lease.job_id.to_string(), lease.attempt_id.to_string(), lease.lease_id.to_string(),
+                lease.worker_id, lease.fencing_token, now_ms],
+            |row| row.get(0),
+        )?;
+        if !owned { return Err(RuntimeError::LeaseLost); }
+        if sequence != expected_sequence {
+            return Err(RuntimeError::Integrity("stale job sequence".into()));
+        }
+        let current = parse_state(&state_text)?;
+        if !current.can_transition_to(next) {
+            return Err(RuntimeError::InvalidTransition { from: state_text, to: next.as_str().into() });
+        }
+        let previous = self.last_event_hash(&tx, lease.job_id)?;
+        let next_sequence = sequence.checked_add(1)
+            .ok_or_else(|| RuntimeError::Integrity("job event sequence exhausted".into()))?;
+        let payload = serde_json::to_vec(&serde_json::json!({"from": current, "to": next,
+            "attempt_id": lease.attempt_id, "fencing_token": lease.fencing_token}))?;
+        let event = self.make_event(lease.job_id, next_sequence, "FENCED_STATE_TRANSITION",
+            now_ms, actor, &contract_hash, previous, &payload)?;
+        let changed = tx.execute(
+            "UPDATE jobs SET state=?1,sequence=?2 WHERE job_id=?3 AND sequence=?4 AND current_attempt=?5",
+            params![next.as_str(), next_sequence, lease.job_id.to_string(), sequence, lease.attempt_id.to_string()],
+        )?;
+        if changed != 1 { return Err(RuntimeError::Integrity("concurrent fenced state transition".into())); }
+        tx.execute("INSERT INTO events(job_id,sequence,event_json) VALUES(?1,?2,?3)",
+            params![lease.job_id.to_string(), next_sequence, serde_json::to_string(&event)?])?;
+        tx.commit()?;
+        Ok(JobSnapshot {
+            job_id: lease.job_id, state: next, contract_hash, sequence: next_sequence,
+            current_attempt: attempt.and_then(|value| Uuid::parse_str(&value).ok()),
+        })
+    }
+
     /// Atomically binds a previously persisted content-addressed artifact to the
     /// exact live attempt. A fenced worker cannot publish metadata for a newer attempt.
     pub fn register_artifact(
@@ -297,17 +351,22 @@ impl JobStore {
         )?;
         if !valid { return Err(RuntimeError::LeaseLost); }
         tx.execute(
-            "INSERT INTO artifacts(digest,size_bytes,media_type,created_at_ms)
-             VALUES(?1,?2,?3,?4)
-             ON CONFLICT(digest) DO UPDATE SET
-               size_bytes=excluded.size_bytes, media_type=excluded.media_type",
+            "INSERT OR IGNORE INTO artifacts(digest,size_bytes,media_type,created_at_ms)
+             VALUES(?1,?2,?3,?4)",
             params![digest, size_bytes as i64, media_type, now_ms],
         )?;
+        let stored_size: i64 = tx.query_row(
+            "SELECT size_bytes FROM artifacts WHERE digest=?1",
+            params![digest], |row| row.get(0),
+        )?;
+        if stored_size != size_bytes as i64 {
+            return Err(RuntimeError::Integrity("content-addressed artifact size conflict".into()));
+        }
         tx.execute(
-            "INSERT OR IGNORE INTO artifact_bindings(job_id,attempt_id,fencing_token,digest,created_at_ms)
-             VALUES(?1,?2,?3,?4,?5)",
+            "INSERT OR IGNORE INTO artifact_bindings(job_id,attempt_id,fencing_token,digest,media_type,created_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6)",
             params![lease.job_id.to_string(), lease.attempt_id.to_string(),
-                lease.fencing_token, digest, now_ms],
+                lease.fencing_token, digest, media_type, now_ms],
         )?;
         tx.commit()?;
         Ok(())
@@ -330,7 +389,7 @@ impl JobStore {
                 JOIN leases l ON l.job_id=b.job_id
                 JOIN jobs j ON j.job_id=b.job_id
                 WHERE b.job_id=?1 AND b.attempt_id=?2 AND b.fencing_token=?3
-                  AND b.digest=?4 AND a.size_bytes=?5 AND a.media_type=?6
+                  AND b.digest=?4 AND a.size_bytes=?5 AND b.media_type=?6
                   AND l.lease_id=?7 AND l.worker_id=?8 AND l.fencing_token=?3
                   AND l.expires_at_ms>?9 AND j.current_attempt=?2
                   AND (j.expires_at_ms IS NULL OR j.expires_at_ms>?9)
