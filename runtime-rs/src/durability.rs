@@ -167,3 +167,82 @@ fn unix_time_ms() -> RuntimeResult<i64> {
     i64::try_from(duration.as_millis())
         .map_err(|_| RuntimeError::Integrity("system timestamp overflow".into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{
+        AcceptanceCriterion, CommitMode, CriterionKind, FilesystemIsolation, IsolationPolicy,
+        NetworkIsolation, ResourceBudget, Trigger,
+    };
+    use crate::state::JobState;
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    fn store_with_lease() -> (Arc<JobStore>, Lease) {
+        let now = unix_time_ms().unwrap();
+        let store = Arc::new(JobStore::open_in_memory(vec![6; 32]).unwrap());
+        let contract = JobContract {
+            schema_version: 1,
+            job_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            tenant_id: "test".into(),
+            created_at_ms: now,
+            expires_at_ms: None,
+            description: "lease supervisor test".into(),
+            desired_outcome: serde_json::json!({"ok": true}),
+            plugin_id: "test.plugin".into(),
+            plugin_version: "1".into(),
+            trigger: Trigger::Immediate,
+            budget: ResourceBudget {
+                max_wall_time_ms: 30_000, max_cpu_time_ms: 30_000,
+                max_memory_bytes: 1024 * 1024, max_storage_bytes: 1024 * 1024,
+                max_network_bytes: 0, max_tokens: 0, max_processes: 1,
+                max_concurrent_children: 0, max_retries: 0,
+            },
+            isolation: IsolationPolicy {
+                filesystem: FilesystemIsolation::Ephemeral,
+                network: NetworkIsolation::Deny,
+                allow_production_writes: false,
+            },
+            max_attempts: 1,
+            criteria: vec![AcceptanceCriterion {
+                id: "integrity".into(), kind: CriterionKind::ArtifactIntegrity,
+                configuration: serde_json::json!({}), required: true,
+            }],
+            commit_mode: CommitMode::Never,
+            target: "test".into(),
+            labels: BTreeMap::new(),
+        };
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "lease-test", now + 4, 300).unwrap().unwrap();
+        (store, lease)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_loss_cancels_token_and_finish_reports_fencing() {
+        let (store, lease) = store_with_lease();
+        let supervisor = LeaseSupervisor::start(Arc::clone(&store), lease.clone(), 300).unwrap();
+        let lost = supervisor.lease_lost();
+        store.release_lease(&lease, unix_time_ms().unwrap()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), lost.cancelled()).await.unwrap();
+        assert!(matches!(supervisor.finish().await, Err(RuntimeError::LeaseLost)));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_long_execution_lease_alive() {
+        let (store, lease) = store_with_lease();
+        let supervisor = LeaseSupervisor::start(Arc::clone(&store), lease.clone(), 300).unwrap();
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        store.validate_lease(&lease, unix_time_ms().unwrap()).unwrap();
+        supervisor.finish().await.unwrap();
+        assert!(matches!(
+            store.validate_lease(&lease, unix_time_ms().unwrap()),
+            Err(RuntimeError::LeaseLost)
+        ));
+    }
+}
