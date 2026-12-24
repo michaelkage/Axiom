@@ -449,7 +449,8 @@ impl JobStore {
                 worker_id: worker, fencing_token: fence, expires_at_ms: expiry,
             };
             let previous = self.last_event_hash(&tx, job_id)?;
-            let next_sequence = sequence + 1;
+            let next_sequence = sequence.checked_add(1)
+                .ok_or_else(|| RuntimeError::Integrity("job event sequence exhausted".into()))?;
             let payload = serde_json::to_vec(&serde_json::json!({
                 "from": state, "to": recovery_state, "reason": "LEASE_EXPIRED",
                 "attempt_id": lease.attempt_id, "fencing_token": fence,
@@ -630,7 +631,9 @@ mod tests {
     #[test]
     fn expired_execution_lease_recovers_to_retry_wait_and_advances_fence() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
-        let job = contract();
+        let mut job = contract();
+        job.max_attempts = 2;
+        job.budget.max_retries = 1;
         let mut snapshot = store.submit(&job).unwrap();
         snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
         snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
