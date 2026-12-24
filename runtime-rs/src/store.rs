@@ -432,9 +432,12 @@ impl JobStore {
             r.get::<_,String>(6)?, r.get::<_,String>(7)?, r.get::<_,u64>(8)?,
             r.get::<_,String>(9)?
         )))?;
+        let mut candidates = Vec::new();
+        for row in rows { candidates.push(row?); }
+        drop(statement);
+
         let mut expired = Vec::new();
-        for row in rows {
-            let (job, attempt, lease_id, worker, fence, expiry, state, contract_hash, sequence, contract_json) = row?;
+        for (job, attempt, lease_id, worker, fence, expiry, state, contract_hash, sequence, contract_json) in candidates {
             let contract: JobContract = serde_json::from_str(&contract_json)?;
             let recovery_state = if fence >= u64::from(contract.max_attempts) {
                 JobState::Quarantined
@@ -467,7 +470,6 @@ impl JobStore {
                 params![job_id.to_string(), next_sequence, serde_json::to_string(&event)?])?;
             expired.push(lease);
         }
-        drop(statement);
         tx.commit()?;
         Ok(expired)
     }
