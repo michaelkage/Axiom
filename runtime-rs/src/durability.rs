@@ -86,7 +86,7 @@ impl LeaseSupervisor {
             lease.attempt_id,
             supervisor.lease_lost(),
         ).await;
-        let mut result = match submitted {
+        let result = match submitted {
             Ok(handle) => handle.result().await,
             Err(error) => {
                 supervisor.finish().await?;
