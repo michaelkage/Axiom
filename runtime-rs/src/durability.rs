@@ -93,7 +93,7 @@ impl LeaseSupervisor {
                 return Err(error);
             }
         };
-        if let Ok(output) = &result {
+        let verification = if let Ok(output) = &result {
             let store_for_check = Arc::clone(&supervisor.store);
             let lease_for_check = lease.clone();
             let digest = output.digest.clone();
@@ -104,9 +104,13 @@ impl LeaseSupervisor {
                 store_for_check.verify_artifact_binding(
                     &lease_for_check, &digest, size, &media_type, now,
                 )
-            }).await.map_err(|e| RuntimeError::Integrity(format!("artifact receipt verification task failed: {e}")))??;
-        }
-        supervisor.finish().await?;
+            }).await.map_err(|e| RuntimeError::Integrity(format!("artifact receipt verification task failed: {e}")))?
+        } else {
+            Ok(())
+        };
+        let release = supervisor.finish().await;
+        verification?;
+        release?;
         Ok(result)
     }
 
