@@ -15,7 +15,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{contract::JobContract, RuntimeError, RuntimeResult};
+use crate::{
+    contract::JobContract,
+    state::JobState,
+    store::{JobSnapshot, JobStore, Lease},
+    RuntimeError, RuntimeResult,
+};
 
 #[derive(Clone, Debug)]
 pub struct ExecutionRequest {
@@ -50,9 +55,16 @@ pub enum ExecutionError {
 }
 
 #[derive(Clone)]
+struct DurableExecutionOwnership {
+    store: Arc<JobStore>,
+    lease: Lease,
+}
+
+#[derive(Clone)]
 pub struct ExecutionContext {
     cancellation: CancellationToken,
     max_output_bytes: u64,
+    ownership: Option<DurableExecutionOwnership>,
 }
 
 impl ExecutionContext {
@@ -68,6 +80,37 @@ impl ExecutionContext {
     /// this while streaming, before committing bytes to durable storage.
     pub fn max_output_bytes(&self) -> u64 {
         self.max_output_bytes
+    }
+
+    /// Persist a lifecycle transition under this execution's exact lease and
+    /// fencing token. Backends call this only after the corresponding platform
+    /// operation has completed (for example, after sandbox creation).
+    pub async fn transition_job_state(
+        &self,
+        next: JobState,
+        actor: impl Into<String>,
+    ) -> Result<JobSnapshot, ExecutionError> {
+        if self.cancellation.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+        let ownership = self.ownership.as_ref().ok_or_else(|| {
+            ExecutionError::Backend("durable state transitions require submit_durable".into())
+        })?;
+        let store = Arc::clone(&ownership.store);
+        let lease = ownership.lease.clone();
+        let actor = actor.into();
+        let now = execution_unix_time_ms()
+            .map_err(|error| ExecutionError::Backend(error.to_string()))?;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let current = store.get(lease.job_id)?
+                .ok_or(RuntimeError::JobNotFound)?;
+            store.transition_for_lease(&lease, current.sequence, next, now, &actor)
+        }).await.map_err(|error| ExecutionError::Backend(format!("state transition task failed: {error}")))?
+            .map_err(|error| ExecutionError::Backend(error.to_string()))?;
+        if self.cancellation.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+        Ok(snapshot)
     }
 }
 
@@ -87,6 +130,7 @@ struct QueuedExecution {
     cancellation: CancellationToken,
     response: oneshot::Sender<Result<ExecutionOutput, ExecutionError>>,
     lease_lost: Option<CancellationToken>,
+    ownership: Option<DurableExecutionOwnership>,
 }
 
 struct PoolInner {
@@ -166,6 +210,7 @@ impl WorkerPool {
             cancellation: cancellation.clone(),
             response,
             lease_lost: None,
+            ownership: None,
         };
 
         tokio::select! {
@@ -198,6 +243,43 @@ impl WorkerPool {
             cancellation: cancellation.clone(),
             response,
             lease_lost: Some(lease_lost),
+            ownership: None,
+        };
+        tokio::select! {
+            _ = self.inner.shutdown.cancelled() => {
+                Err(RuntimeError::InvalidContract("worker pool is shutting down".into()))
+            }
+            result = self.inner.sender.send(queued) => {
+                result.map_err(|_| RuntimeError::InvalidContract("worker pool is unavailable".into()))?;
+                Ok(ExecutionHandle { response: receiver, cancellation })
+            }
+        }
+    }
+
+    /// Submit an execution with the JobStore and lease injected into its
+    /// context, enabling atomic fenced lifecycle transitions from the backend.
+    pub async fn submit_durable(
+        &self,
+        contract: JobContract,
+        lease: Lease,
+        store: Arc<JobStore>,
+        lease_lost: CancellationToken,
+    ) -> RuntimeResult<ExecutionHandle> {
+        contract.validate()?;
+        if contract.job_id != lease.job_id {
+            return Err(RuntimeError::InvalidContract("lease and job contract identities differ".into()));
+        }
+        if self.inner.shutdown.is_cancelled() || lease_lost.is_cancelled() {
+            return Err(RuntimeError::LeaseLost);
+        }
+        let cancellation = self.inner.shutdown.child_token();
+        let (response, receiver) = oneshot::channel();
+        let queued = QueuedExecution {
+            request: ExecutionRequest { contract, attempt_id: lease.attempt_id },
+            cancellation: cancellation.clone(),
+            response,
+            lease_lost: Some(lease_lost),
+            ownership: Some(DurableExecutionOwnership { store, lease }),
         };
         tokio::select! {
             _ = self.inner.shutdown.cancelled() => {
@@ -292,6 +374,7 @@ async fn worker_loop(
         let context = ExecutionContext {
             cancellation: queued.cancellation.clone(),
             max_output_bytes: queued.request.contract.budget.max_storage_bytes,
+            ownership: queued.ownership.clone(),
         };
         let result = tokio::select! {
             _ = shutdown.cancelled() => {
@@ -501,4 +584,11 @@ mod tests {
         assert!(WorkerPool::start(Arc::new(EchoBackend), 1, 0).is_err());
         assert!(WorkerPool::start(Arc::new(EchoBackend), 1, 1).is_err());
     }
+}
+
+fn execution_unix_time_ms() -> RuntimeResult<i64> {
+    let duration = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| RuntimeError::Integrity(format!("system clock precedes epoch: {e}")))?;
+    i64::try_from(duration.as_millis())
+        .map_err(|_| RuntimeError::Integrity("system timestamp overflow".into()))
 }
