@@ -585,6 +585,29 @@ mod tests {
     }
 
     #[test]
+    fn fenced_transition_rejects_stale_attempt_after_reacquisition() {
+        let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
+        let job = contract();
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
+        store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        let first = store.acquire_lease(job.job_id, "worker-a", 104, 10).unwrap().unwrap();
+        let second = store.acquire_lease(job.job_id, "worker-b", 115, 100).unwrap().unwrap();
+
+        assert!(matches!(
+            store.transition_for_lease(&first, 4, JobState::SandboxCreating, 116, "worker-a"),
+            Err(RuntimeError::LeaseLost)
+        ));
+        let transitioned = store.transition_for_lease(
+            &second, 4, JobState::SandboxCreating, 116, "worker-b",
+        ).unwrap();
+        assert_eq!(transitioned.state, JobState::SandboxCreating);
+        assert_eq!(transitioned.current_attempt, Some(second.attempt_id));
+        store.verify_ledger(job.job_id).unwrap();
+    }
+
+    #[test]
     fn expired_execution_lease_recovers_to_retry_wait_and_advances_fence() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
         let job = contract();
