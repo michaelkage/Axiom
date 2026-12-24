@@ -10,7 +10,12 @@ use std::{sync::Arc, time::Duration};
 use tokio::{task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
 
-use crate::{store::{JobStore, Lease}, RuntimeError, RuntimeResult};
+use crate::{
+    contract::JobContract,
+    execution::{ExecutionError, ExecutionOutput, WorkerPool},
+    store::{JobStore, Lease},
+    RuntimeError, RuntimeResult,
+};
 
 pub struct LeaseSupervisor {
     store: Arc<JobStore>,
@@ -26,12 +31,15 @@ impl LeaseSupervisor {
         if ttl_ms < 3 {
             return Err(RuntimeError::InvalidContract("lease TTL must be at least 3ms".into()));
         }
+        let now = unix_time_ms()?;
+        store.validate_lease(&lease, now)?;
+        let remaining_ms = lease.expires_at_ms.saturating_sub(now) as u64;
         let lost = CancellationToken::new();
         let stop = CancellationToken::new();
         let lost_task = lost.clone();
         let stop_task = stop.clone();
         let store_task = Arc::clone(&store);
-        let interval_ms = (ttl_ms / 3).max(1);
+        let interval_ms = (ttl_ms / 3).min((remaining_ms / 3).max(1)).max(1);
         let mut current_lease = lease.clone();
 
         let task = tokio::spawn(async move {
@@ -57,6 +65,36 @@ impl LeaseSupervisor {
         });
 
         Ok(Self { store, lease, ttl_ms, lost, stop, task: Some(task) })
+    }
+
+    /// Run a contract using the lease's attempt identity. The returned outer
+    /// error represents lost ownership/storage failure; the inner result is the
+    /// backend execution result. Lease release is attempted on every normal path.
+    pub async fn run_leased(
+        pool: &WorkerPool,
+        store: Arc<JobStore>,
+        lease: Lease,
+        ttl_ms: u64,
+        contract: JobContract,
+    ) -> RuntimeResult<Result<ExecutionOutput, ExecutionError>> {
+        if contract.job_id != lease.job_id {
+            return Err(RuntimeError::InvalidContract("lease and job contract identities differ".into()));
+        }
+        let supervisor = Self::start(store, lease.clone(), ttl_ms)?;
+        let submitted = pool.submit_leased(
+            contract,
+            lease.attempt_id,
+            supervisor.lease_lost(),
+        ).await;
+        let result = match submitted {
+            Ok(handle) => handle.result().await,
+            Err(error) => {
+                supervisor.finish().await?;
+                return Err(error);
+            }
+        };
+        supervisor.finish().await?;
+        Ok(result)
     }
 
     pub fn lease_lost(&self) -> CancellationToken {
