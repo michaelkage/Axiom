@@ -318,6 +318,9 @@ impl JobStore {
     pub fn verify_artifact_binding(
         &self, lease: &Lease, digest: &str, size_bytes: u64, media_type: &str, now_ms: i64,
     ) -> RuntimeResult<()> {
+        if size_bytes > i64::MAX as u64 {
+            return Err(RuntimeError::InvalidContract("artifact size exceeds SQLite integer range".into()));
+        }
         let connection = self.connection.lock()
             .map_err(|_| RuntimeError::Integrity("storage mutex poisoned".into()))?;
         let valid: bool = connection.query_row(
