@@ -246,11 +246,16 @@ mod tests {
         AcceptanceCriterion, CommitMode, CriterionKind, FilesystemIsolation, IsolationPolicy,
         NetworkIsolation, ResourceBudget, Trigger,
     };
-    use crate::state::JobState;
-    use std::collections::BTreeMap;
+    use crate::{
+        artifact_store::FileArtifactStore,
+        execution::{ExecutionBackend, ExecutionContext, ExecutionRequest},
+        state::JobState,
+    };
+    use async_trait::async_trait;
+    use std::{collections::BTreeMap, io::Cursor};
     use uuid::Uuid;
 
-    fn store_with_lease() -> (Arc<JobStore>, Lease) {
+    fn store_with_lease() -> (Arc<JobStore>, Lease, JobContract) {
         let now = unix_time_ms().unwrap();
         let store = Arc::new(JobStore::open_in_memory(vec![6; 32]).unwrap());
         let contract = JobContract {
@@ -290,18 +295,71 @@ mod tests {
         snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
         store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
         let lease = store.acquire_lease(contract.job_id, "lease-test", now + 4, 300).unwrap().unwrap();
-        (store, lease)
+        (store, lease, contract)
     }
 
     #[tokio::test]
     async fn heartbeat_loss_cancels_token_and_finish_reports_fencing() {
-        let (store, lease) = store_with_lease();
+        let (store, lease, _) = store_with_lease();
         let supervisor = LeaseSupervisor::start(Arc::clone(&store), lease.clone(), 300).unwrap();
         let lost = supervisor.lease_lost();
         store.release_lease(&lease, unix_time_ms().unwrap()).unwrap();
 
         tokio::time::timeout(Duration::from_secs(2), lost.cancelled()).await.unwrap();
         assert!(matches!(supervisor.finish().await, Err(RuntimeError::LeaseLost)));
+    }
+
+    struct PersistingBackend {
+        store: Arc<JobStore>,
+        lease: Lease,
+        artifacts: Arc<FileArtifactStore>,
+    }
+
+    #[async_trait]
+    impl ExecutionBackend for PersistingBackend {
+        async fn execute(
+            &self,
+            _request: ExecutionRequest,
+            context: ExecutionContext,
+        ) -> Result<ExecutionOutput, ExecutionError> {
+            context.transition_job_state(JobState::Executing, "test-backend").await?;
+            let bytes = b"durable worker output";
+            let manifest = self.artifacts.persist(
+                &self.store, &self.lease, Cursor::new(bytes),
+                "test-snapshot".into(), "text/plain".into(),
+                context.max_output_bytes(), unix_time_ms().map_err(|e| ExecutionError::Backend(e.to_string()))?,
+            ).map_err(|e| ExecutionError::Backend(e.to_string()))?;
+            Ok(ExecutionOutput {
+                artifact_id: manifest.artifact_digest.clone(),
+                digest: manifest.artifact_digest.trim_start_matches("sha256:").to_string(),
+                size_bytes: manifest.size_bytes,
+                media_type: manifest.media_type,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_worker_runs_fenced_lifecycle_and_seals_persisted_output() {
+        let (store, lease, contract) = store_with_lease();
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = Arc::new(FileArtifactStore::open(directory.path()).unwrap());
+        let backend = Arc::new(PersistingBackend {
+            store: Arc::clone(&store),
+            lease: lease.clone(),
+            artifacts,
+        });
+        let pool = WorkerPool::start(backend, 1, 2).unwrap();
+
+        let output = LeaseSupervisor::run_leased(
+            &pool, Arc::clone(&store), lease.clone(), 1_000, contract,
+        ).await.unwrap().unwrap();
+
+        assert_eq!(output.size_bytes, b"durable worker output".len() as u64);
+        let snapshot = store.get(lease.job_id).unwrap().unwrap();
+        assert_eq!(snapshot.state, JobState::OutputSealed);
+        assert_eq!(snapshot.current_attempt, Some(lease.attempt_id));
+        store.verify_ledger(lease.job_id).unwrap();
+        pool.shutdown().await;
     }
 
     #[tokio::test]
