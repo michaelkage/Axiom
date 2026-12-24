@@ -115,7 +115,9 @@ impl ExecutionContext {
 }
 
 /// Implementations must enforce OS-level filesystem, process, network and
-/// memory restrictions. This trait is only the bounded orchestration boundary.
+/// memory restrictions. With submit_durable, the backend must call
+/// ExecutionContext::transition_job_state(Executing, ...) only after the
+/// concrete sandbox is ready. This trait is not itself an OS sandbox.
 #[async_trait]
 pub trait ExecutionBackend: Send + Sync + 'static {
     async fn execute(
