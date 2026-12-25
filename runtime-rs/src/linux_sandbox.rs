@@ -98,8 +98,8 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             return Err(RuntimeError::InvalidContract("immutable input must be a directory".into()));
         }
 
-        let workspace = self.root.join(job.to_string()).join(attempt.to_string());
-        fs::create_dir_all(&workspace)?;
+        let workspace = &request.writable_overlay;
+        fs::create_dir_all(workspace)?;
         let workspace = fs::canonicalize(workspace)?;
         if !workspace.starts_with(&self.root) || workspace == self.root {
             return Err(RuntimeError::Integrity("sandbox workspace escaped its configured root".into()));
@@ -115,6 +115,7 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             id: format!("{job}:{attempt}"),
             workspace,
             platform_profile: "linux-bubblewrap-ephemeral-deny-network-v1".into(),
+            immutable_input,
             enforced_controls: vec![
                 "user-namespace".into(),
                 "mount-namespace".into(),
@@ -191,7 +192,8 @@ impl LinuxSandboxWorkload {
     fn command(&self, request: &ExecutionRequest, sandbox: &SandboxHandle) -> RuntimeResult<Command> {
         let input = PathBuf::from("/input");
         let workspace = PathBuf::from("/workspace");
-        let output = sandbox.workspace.join("axiom-output.bin");
+        let host_output = sandbox.workspace.join("axiom-output.bin");
+        fs::File::create(&host_output)?;
         let mut command = Command::new(&self.adapter.config.prlimit);
         let budget = &request.contract.budget;
         let cpu_seconds = budget.max_cpu_time_ms.saturating_add(999) / 1000;
@@ -209,10 +211,11 @@ impl LinuxSandboxWorkload {
             .arg("--ro-bind").arg("/bin").arg("/bin")
             .arg("--dev").arg("/dev")
             .arg("--proc").arg("/proc")
-            .arg("--tmpfs").arg("/tmp")
-            .arg("--dir").arg(&workspace)
-            .arg("--bind").arg(&sandbox.workspace).arg(&workspace)
-            .arg("--ro-bind").arg(request.contract.job_id.to_string()).arg(&input);
+            .arg("--size").arg(budget.max_storage_bytes.to_string())
+            .arg("--tmpfs").arg(&workspace)
+            .arg("--bind").arg(&host_output).arg(workspace.join("axiom-output.bin"))
+            .arg("--dir").arg(workspace.join("tmp"))
+            .arg("--ro-bind").arg(&sandbox.immutable_input).arg(&input);
 
         // Mount only conventional runtime libraries and certificate material
         // when present. No home directory, host /etc, credentials, or sockets.
@@ -230,7 +233,8 @@ impl LinuxSandboxWorkload {
             .arg(output)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", "/tmp")
+            .env("HOME", "/workspace")
+            .env("TMPDIR", "/workspace/tmp")
             .env("LANG", "C.UTF-8")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
