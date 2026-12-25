@@ -344,7 +344,7 @@ impl JobStore {
              WHERE l.job_id=?1 AND l.attempt_id=?2 AND l.lease_id=?3 AND l.worker_id=?4
                AND l.fencing_token=?5 AND l.expires_at_ms>?6
                AND (j.expires_at_ms IS NULL OR j.expires_at_ms>?6)
-               AND j.current_attempt=?2)",
+               AND j.current_attempt=?2 AND j.state='EXECUTING')",
             params![lease.job_id.to_string(), lease.attempt_id.to_string(), lease.lease_id.to_string(),
                 lease.worker_id, lease.fencing_token, now_ms],
             |row| row.get(0),
@@ -391,7 +391,7 @@ impl JobStore {
                 WHERE b.job_id=?1 AND b.attempt_id=?2 AND b.fencing_token=?3
                   AND b.digest=?4 AND a.size_bytes=?5 AND b.media_type=?6
                   AND l.lease_id=?7 AND l.worker_id=?8 AND l.fencing_token=?3
-                  AND l.expires_at_ms>?9 AND j.current_attempt=?2
+                  AND l.expires_at_ms>?9 AND j.current_attempt=?2 AND j.state='EXECUTING'
                   AND (j.expires_at_ms IS NULL OR j.expires_at_ms>?9)
             )",
             params![lease.job_id.to_string(), lease.attempt_id.to_string(), lease.fencing_token,
@@ -686,7 +686,9 @@ mod tests {
         snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
         store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
         let first = store.acquire_lease(job.job_id, "worker-a", 104, 10).unwrap().unwrap();
-        store.register_artifact(&first, &"a".repeat(64), 12, "text/plain", 105).unwrap();
+        snapshot = store.transition_for_lease(&first, 4, JobState::SandboxCreating, 105, "worker-a").unwrap();
+        store.transition_for_lease(&first, snapshot.sequence, JobState::Executing, 106, "worker-a").unwrap();
+        store.register_artifact(&first, &"a".repeat(64), 12, "text/plain", 107).unwrap();
         let second = store.acquire_lease(job.job_id, "worker-b", 115, 100).unwrap().unwrap();
         assert!(matches!(
             store.register_artifact(&first, &"b".repeat(64), 12, "text/plain", 116),
