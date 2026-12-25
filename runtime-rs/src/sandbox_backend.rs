@@ -34,6 +34,57 @@ pub trait SandboxWorkload: Send + Sync + 'static {
     ) -> Result<SandboxOutput, ExecutionError>;
 }
 
+struct SandboxCleanupGuard {
+    adapter: Arc<dyn SandboxAdapter>,
+    handle: Option<SandboxHandle>,
+}
+
+impl SandboxCleanupGuard {
+    fn new(adapter: Arc<dyn SandboxAdapter>, handle: SandboxHandle) -> Self {
+        Self { adapter, handle: Some(handle) }
+    }
+
+    async fn cleanup(&mut self) -> RuntimeResult<()> {
+        let Some(handle) = self.handle.as_ref().cloned() else { return Ok(()); };
+        let adapter = Arc::clone(&self.adapter);
+        tokio::task::spawn_blocking(move || cleanup_platform_sandbox(adapter, handle))
+            .await
+            .map_err(|error| RuntimeError::Integrity(format!("sandbox cleanup task failed: {error}")))??;
+        self.handle = None;
+        Ok(())
+    }
+}
+
+impl Drop for SandboxCleanupGuard {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else { return; };
+        let adapter = Arc::clone(&self.adapter);
+        let cleanup = move || {
+            let _ = cleanup_platform_sandbox(adapter, handle);
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(cleanup);
+        } else {
+            std::thread::spawn(cleanup);
+        }
+    }
+}
+
+fn cleanup_platform_sandbox(
+    adapter: Arc<dyn SandboxAdapter>,
+    handle: SandboxHandle,
+) -> RuntimeResult<()> {
+    let terminate = adapter.terminate(&handle);
+    let destroy = adapter.destroy(&handle);
+    match (terminate, destroy) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
+        (Err(first), Err(second)) => Err(RuntimeError::Integrity(format!(
+            "sandbox termination failed: {first}; destruction also failed: {second}",
+        ))),
+    }
+}
+
 pub struct SandboxedExecutionBackend {
     adapter: Arc<dyn SandboxAdapter>,
     workload: Arc<dyn SandboxWorkload>,
@@ -75,22 +126,6 @@ impl SandboxedExecutionBackend {
         })?
     }
 
-    async fn cleanup_sandbox(&self, handle: SandboxHandle) -> RuntimeResult<()> {
-        let adapter = Arc::clone(&self.adapter);
-        tokio::task::spawn_blocking(move || {
-            let terminate = adapter.terminate(&handle);
-            let destroy = adapter.destroy(&handle);
-            match (terminate, destroy) {
-                (Ok(()), Ok(())) => Ok(()),
-                (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
-                (Err(first), Err(second)) => Err(RuntimeError::Integrity(format!(
-                    "sandbox termination failed: {first}; destruction also failed: {second}",
-                ))),
-            }
-        }).await.map_err(|error| {
-            RuntimeError::Integrity(format!("sandbox cleanup task failed: {error}"))
-        })?
-    }
 }
 
 #[async_trait]
@@ -119,6 +154,7 @@ impl ExecutionBackend for SandboxedExecutionBackend {
             request.contract.budget.clone(),
         ).await.map_err(|error| ExecutionError::Backend(error.to_string()))?;
 
+        let mut cleanup_guard = SandboxCleanupGuard::new(Arc::clone(&self.adapter), sandbox);
         let result = async {
             if context.is_cancelled() {
                 return Err(ExecutionError::Cancelled);
@@ -136,7 +172,7 @@ impl ExecutionBackend for SandboxedExecutionBackend {
             ).await
         }.await;
 
-        let cleanup = self.cleanup_sandbox(sandbox).await;
+        let cleanup = cleanup_guard.cleanup().await;
         match (result, cleanup) {
             (Ok(output), Ok(())) => Ok(output),
             (Err(error), _) => Err(error),
