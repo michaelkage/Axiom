@@ -260,6 +260,8 @@ mod tests {
         snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
         store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
         let lease = store.acquire_lease(contract.job_id, "artifact-test", now + 4, 60_000).unwrap().unwrap();
+        snapshot = store.transition_for_lease(&lease, snapshot.sequence, JobState::SandboxCreating, now + 5, "artifact-test").unwrap();
+        store.transition_for_lease(&lease, snapshot.sequence, JobState::Executing, now + 6, "artifact-test").unwrap();
 
         let directory = tempfile::tempdir().unwrap();
         let artifacts = FileArtifactStore::open(directory.path()).unwrap();
