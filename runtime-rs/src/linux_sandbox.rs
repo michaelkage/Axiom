@@ -92,15 +92,6 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             .map_err(|_| RuntimeError::InvalidContract("invalid sandbox job UUID".into()))?;
         let attempt = uuid::Uuid::parse_str(&request.attempt_id)
             .map_err(|_| RuntimeError::InvalidContract("invalid sandbox attempt UUID".into()))?;
-        let immutable_input = fs::canonicalize(&request.immutable_input)
-            .map_err(|error| RuntimeError::Integrity(format!("immutable input is unavailable: {error}")))?;
-        if !immutable_input.is_dir() {
-            return Err(RuntimeError::InvalidContract("immutable input must be a directory".into()));
-        }
-
-        if !immutable_input.starts_with(&self.root) {
-            return Err(RuntimeError::Integrity("immutable input must be inside the configured sandbox root".into()));
-        }
         let job_root = self.root.join(job.to_string());
         fs::create_dir_all(&job_root)?;
         let job_root = fs::canonicalize(job_root)?;
@@ -113,11 +104,24 @@ impl SandboxAdapter for LinuxSandboxAdapter {
         if !attempt_root.starts_with(&self.root) || attempt_root == self.root {
             return Err(RuntimeError::Integrity("sandbox attempt directory escaped its configured root".into()));
         }
+        let expected_input = attempt_root.join("input");
+        if request.immutable_input != expected_input {
+            return Err(RuntimeError::Integrity("immutable input path does not match its job/attempt identity".into()));
+        }
+        if !expected_input.exists() {
+            fs::create_dir(&expected_input)?;
+        }
+        let immutable_input = fs::canonicalize(&expected_input)?;
+        if !immutable_input.is_dir() || !immutable_input.starts_with(&self.root) {
+            return Err(RuntimeError::Integrity("immutable input must be a directory inside the configured sandbox root".into()));
+        }
         let expected_workspace = attempt_root.join("workspace");
         if request.writable_overlay != expected_workspace {
             return Err(RuntimeError::Integrity("sandbox workspace path does not match its job/attempt identity".into()));
         }
-        fs::create_dir_all(&expected_workspace)?;
+        if !expected_workspace.exists() {
+            fs::create_dir(&expected_workspace)?;
+        }
         let workspace = fs::canonicalize(expected_workspace)?;
         if !workspace.starts_with(&self.root) || workspace == self.root {
             return Err(RuntimeError::Integrity("sandbox workspace escaped its configured root".into()));
@@ -155,6 +159,7 @@ impl SandboxAdapter for LinuxSandboxAdapter {
 
     fn enforce_limits(&self, handle: &SandboxHandle, limits: &ResourceBudget) -> RuntimeResult<()> {
         if !handle.workspace.starts_with(&self.root)
+            || !handle.immutable_input.starts_with(&self.root)
             || limits.max_wall_time_ms == 0
             || limits.max_cpu_time_ms == 0
             || limits.max_memory_bytes == 0
@@ -263,6 +268,46 @@ impl LinuxSandboxWorkload {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         Ok(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{FilesystemIsolation, IsolationPolicy, NetworkIsolation};
+
+    fn request() -> SandboxRequest {
+        SandboxRequest {
+            job_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            immutable_input: PathBuf::from("/tmp/input"),
+            writable_overlay: PathBuf::from("/tmp/workspace"),
+            isolation: IsolationPolicy {
+                filesystem: FilesystemIsolation::Ephemeral,
+                network: NetworkIsolation::Deny,
+                allow_production_writes: false,
+            },
+        }
+    }
+
+    #[test]
+    fn linux_policy_rejects_network_allowlists_and_snapshot_modes() {
+        let mut request = request();
+        request.isolation.network = NetworkIsolation::Allowlist(vec!["example.com".into()]);
+        assert!(LinuxSandboxAdapter::require_policy(&request).is_err());
+
+        request.isolation.network = NetworkIsolation::Deny;
+        request.isolation.filesystem = FilesystemIsolation::Snapshot;
+        assert!(LinuxSandboxAdapter::require_policy(&request).is_err());
+
+        request.isolation.filesystem = FilesystemIsolation::Ephemeral;
+        request.isolation.allow_production_writes = true;
+        assert!(LinuxSandboxAdapter::require_policy(&request).is_err());
+    }
+
+    #[test]
+    fn linux_policy_accepts_only_ephemeral_network_denied_execution() {
+        assert!(LinuxSandboxAdapter::require_policy(&request()).is_ok());
     }
 }
 
