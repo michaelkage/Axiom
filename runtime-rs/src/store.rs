@@ -680,23 +680,24 @@ mod tests {
     #[test]
     fn artifact_binding_requires_current_unexpired_fenced_attempt() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
-        let job = contract();
+        let mut job = contract();
+        job.max_attempts = 2;
         let mut snapshot = store.submit(&job).unwrap();
         snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
         snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
-        store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
         let first = store.acquire_lease(job.job_id, "worker-a", 104, 10).unwrap().unwrap();
-        snapshot = store.transition_for_lease(&first, 4, JobState::SandboxCreating, 105, "worker-a").unwrap();
+        snapshot = store.transition_for_lease(&first, snapshot.sequence, JobState::SandboxCreating, 105, "worker-a").unwrap();
         store.transition_for_lease(&first, snapshot.sequence, JobState::Executing, 106, "worker-a").unwrap();
         store.register_artifact(&first, &"a".repeat(64), 12, "text/plain", 107).unwrap();
+        store.recover_expired_leases(115).unwrap();
         let second = store.acquire_lease(job.job_id, "worker-b", 115, 100).unwrap().unwrap();
-        assert!(matches!(
-            store.register_artifact(&first, &"b".repeat(64), 12, "text/plain", 116),
-            Err(RuntimeError::LeaseLost)
-        ));
-        store.register_artifact(&second, &"c".repeat(64), 12, "text/plain", 116).unwrap();
+        let current = store.get(job.job_id).unwrap().unwrap();
+        let creating = store.transition_for_lease(&second, current.sequence, JobState::SandboxCreating, 116, "worker-b").unwrap();
+        store.transition_for_lease(&second, creating.sequence, JobState::Executing, 117, "worker-b").unwrap();
+        assert!(matches!(store.register_artifact(&first, &"b".repeat(64), 12, "text/plain", 118), Err(RuntimeError::LeaseLost)));
+        store.register_artifact(&second, &"c".repeat(64), 12, "text/plain", 118).unwrap();
     }
-
     #[test]
     fn ledger_verification_detects_deleted_suffix() {
         let store = JobStore::open_in_memory(vec![9; 32]).unwrap();
