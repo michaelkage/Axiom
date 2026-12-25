@@ -15,6 +15,8 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 - Deterministic verifier interfaces and output-bound verification proof signing.
 - Commit authorization bound to the signed verification policy, contract, output artifact and base revision; human approval requires a separate signed, expiring, job/attempt/output/base-scoped approval proof.
 - A sandbox adapter contract that requires implementations to report enforced controls.
+- A bounded Tokio worker pool with SQLite lease supervision, startup crash recovery, exact fencing-token lifecycle transitions, and lease-bound artifact persistence exposed directly through `ExecutionContext::persist_artifact`.
+- Streaming content-addressed artifact writes with SHA-256, output-budget enforcement, private temporary files, fsync, atomic publication, transactional attempt binding, and orphan cleanup.
 - PostgreSQL 15+ distributed-coordination migration with atomic idempotent job submission, database-clock lease acquisition/renewal/validation/release, fencing and job-deadline enforcement, atomic event append/state/outbox transactions, a non-login least-privilege runtime role, transactional inbox/outbox tables and append-only event enforcement.
 - Signed ledger checkpoint format and compare-and-set external-anchor interface.
 
@@ -28,7 +30,7 @@ cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::s
 
 ## Explicit limitations
 
-This is the first kernel milestone, not a completed production execution service. No OS sandbox adapter is enabled yet. The WASM host, PostgreSQL coordination, authenticated remote transport, a production independent checkpoint-anchor adapter, approval UI and target-specific promotion adapters remain subsequent milestones.
+This is the first kernel milestone, not a completed production execution service. The durable runner and artifact path are implemented, but no concrete OS sandbox adapter or production workload backend is enabled yet. The WASM host, PostgreSQL coordination, authenticated remote transport, a production independent checkpoint-anchor adapter, approval UI and target-specific promotion adapters remain subsequent milestones.
 
 The signing key is supplied by the host and must be protected by OS-backed secret storage, never stored beside SQLite. HMAC is appropriate for local integrity under a protected key; distributed independent verification should use asymmetric signatures and managed key rotation.
 
