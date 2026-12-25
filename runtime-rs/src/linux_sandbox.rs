@@ -52,6 +52,11 @@ impl LinuxSandboxAdapter {
     pub fn new(config: LinuxSandboxConfig) -> RuntimeResult<Self> {
         fs::create_dir_all(&config.workspace_root)?;
         let root = fs::canonicalize(&config.workspace_root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self { config, root })
     }
 
@@ -165,6 +170,7 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             || limits.max_memory_bytes == 0
             || limits.max_storage_bytes == 0
             || limits.max_processes == 0
+            || limits.max_concurrent_children != 0
             || limits.max_network_bytes != 0
         {
             return Err(RuntimeError::InvalidContract("unsupported or invalid Linux sandbox resource budget".into()));
@@ -189,7 +195,11 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             return Err(RuntimeError::Integrity("refusing to remove a path outside the sandbox root".into()));
         }
         if handle.workspace.exists() {
-            fs::remove_dir_all(&handle.workspace)?;
+            let canonical = fs::canonicalize(&handle.workspace)?;
+            if !canonical.starts_with(&self.root) || canonical == self.root {
+                return Err(RuntimeError::Integrity("sandbox workspace changed to an unsafe path".into()));
+            }
+            fs::remove_dir_all(canonical)?;
         }
         Ok(())
     }
@@ -322,8 +332,15 @@ impl SandboxWorkload for LinuxSandboxWorkload {
         if context.is_cancelled() {
             return Err(ExecutionError::Cancelled);
         }
-        if !LinuxSandboxAdapter::executable_available(&self.executable) {
-            return Err(ExecutionError::Backend("configured workload executable is unavailable".into()));
+        let executable_is_visible = if self.executable.is_absolute() {
+            self.executable.starts_with("/usr") || self.executable.starts_with("/bin")
+        } else {
+            self.executable.components().count() == 1
+        };
+        if !executable_is_visible || !LinuxSandboxAdapter::executable_available(&self.executable) {
+            return Err(ExecutionError::Backend(
+                "workload executable must be available on the host and inside the mounted /usr or /bin runtime".into(),
+            ));
         }
 
         let output_path = sandbox.workspace.join("axiom-output.bin");
