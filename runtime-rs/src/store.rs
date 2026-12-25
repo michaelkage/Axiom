@@ -598,7 +598,7 @@ mod tests {
         let mut snapshot = store.submit(&job).unwrap();
         snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, 101, "runtime").unwrap();
         snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, 102, "runtime").unwrap();
-        store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Admitted, 103, "scheduler").unwrap();
         let first = store.acquire_lease(job.job_id, "worker-a", 104, 10).unwrap().unwrap();
         store.validate_lease(&first, 105).unwrap();
         let second = store.acquire_lease(job.job_id, "worker-b", 115, 10).unwrap().unwrap();
