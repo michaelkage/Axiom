@@ -22,6 +22,8 @@ pub enum RuntimeError {
     Integrity(String),
     #[error("storage error: {0}")]
     Storage(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("cryptographic operation failed")]
