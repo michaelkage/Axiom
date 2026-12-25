@@ -382,8 +382,6 @@ mod tests {
     }
 
     struct PersistingBackend {
-        store: Arc<JobStore>,
-        lease: Lease,
         artifacts: Arc<FileArtifactStore>,
     }
 
@@ -395,18 +393,12 @@ mod tests {
             context: ExecutionContext,
         ) -> Result<ExecutionOutput, ExecutionError> {
             context.transition_job_state(JobState::Executing, "test-backend").await?;
-            let bytes = b"durable worker output";
-            let manifest = self.artifacts.persist(
-                &self.store, &self.lease, Cursor::new(bytes),
-                "test-snapshot".into(), "text/plain".into(),
-                context.max_output_bytes(), unix_time_ms().map_err(|e| ExecutionError::Backend(e.to_string()))?,
-            ).map_err(|e| ExecutionError::Backend(e.to_string()))?;
-            Ok(ExecutionOutput {
-                artifact_id: manifest.artifact_digest.clone(),
-                digest: manifest.artifact_digest.trim_start_matches("sha256:").to_string(),
-                size_bytes: manifest.size_bytes,
-                media_type: manifest.media_type,
-            })
+            context.persist_artifact(
+                Arc::clone(&self.artifacts),
+                Cursor::new(b"durable worker output".to_vec()),
+                "test-snapshot".into(),
+                "text/plain".into(),
+            ).await
         }
     }
 
@@ -415,11 +407,7 @@ mod tests {
         let (store, lease, contract) = store_with_lease();
         let directory = tempfile::tempdir().unwrap();
         let artifacts = Arc::new(FileArtifactStore::open(directory.path()).unwrap());
-        let backend = Arc::new(PersistingBackend {
-            store: Arc::clone(&store),
-            lease: lease.clone(),
-            artifacts,
-        });
+        let backend = Arc::new(PersistingBackend { artifacts });
         let pool = WorkerPool::start(backend, 1, 2).unwrap();
 
         let output = LeaseSupervisor::run_leased(
