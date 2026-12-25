@@ -78,8 +78,15 @@ impl SandboxedExecutionBackend {
     async fn cleanup_sandbox(&self, handle: SandboxHandle) -> RuntimeResult<()> {
         let adapter = Arc::clone(&self.adapter);
         tokio::task::spawn_blocking(move || {
-            adapter.terminate(&handle)?;
-            adapter.destroy(&handle)
+            let terminate = adapter.terminate(&handle);
+            let destroy = adapter.destroy(&handle);
+            match (terminate, destroy) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
+                (Err(first), Err(second)) => Err(RuntimeError::Integrity(format!(
+                    "sandbox termination failed: {first}; destruction also failed: {second}",
+                ))),
+            }
         }).await.map_err(|error| {
             RuntimeError::Integrity(format!("sandbox cleanup task failed: {error}"))
         })?
