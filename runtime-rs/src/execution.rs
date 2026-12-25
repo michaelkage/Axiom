@@ -472,7 +472,9 @@ mod tests {
         AcceptanceCriterion, CommitMode, CriterionKind, FilesystemIsolation,
         IsolationPolicy, NetworkIsolation, ResourceBudget, Trigger,
     };
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, io::Cursor};
+    use crate::{artifact_store::FileArtifactStore, state::JobState, store::JobStore};
+    use tokio_util::sync::CancellationToken;
 
     struct EchoBackend;
 
@@ -490,6 +492,27 @@ mod tests {
                 size_bytes: bytes.len() as u64,
                 media_type: "text/plain".into(),
             })
+        }
+    }
+
+    struct PersistingBackend {
+        artifacts: Arc<FileArtifactStore>,
+    }
+
+    #[async_trait]
+    impl ExecutionBackend for PersistingBackend {
+        async fn execute(
+            &self,
+            _request: ExecutionRequest,
+            context: ExecutionContext,
+        ) -> Result<ExecutionOutput, ExecutionError> {
+            context.transition_job_state(JobState::Executing, "sandbox-test").await?;
+            context.persist_artifact(
+                Arc::clone(&self.artifacts),
+                Cursor::new(b"lease-bound durable artifact".to_vec()),
+                "output-1".into(),
+                "text/plain".into(),
+            ).await
         }
     }
 
@@ -578,6 +601,40 @@ mod tests {
         let output = handle.result().await.unwrap();
         assert_eq!(output.size_bytes, b"bounded worker test".len() as u64);
         assert_eq!(output.digest, crate::ledger::digest(b"bounded worker test"));
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn durable_backend_persists_artifact_under_its_exact_lease() {
+        let now = execution_unix_time_ms().unwrap();
+        let job = contract(10_000, 1024);
+        let store = Arc::new(JobStore::open_in_memory(vec![4; 32]).unwrap());
+        let mut snapshot = store.submit(&job).unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        snapshot = store.transition(job.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(job.job_id, "durable-backend-test", now + 4, 60_000).unwrap().unwrap();
+        store.transition_for_lease(&lease, snapshot.sequence, JobState::SandboxCreating, now + 5, "test").unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = Arc::new(FileArtifactStore::open(directory.path()).unwrap());
+        let pool = WorkerPool::start(
+            Arc::new(PersistingBackend { artifacts }),
+            1,
+            1,
+        ).unwrap();
+        let handle = pool.submit_durable(
+            job,
+            lease.clone(),
+            Arc::clone(&store),
+            CancellationToken::new(),
+        ).await.unwrap();
+        let output = handle.result().await.unwrap();
+        store.verify_artifact_binding(
+            &lease, &output.digest, output.size_bytes, &output.media_type,
+            execution_unix_time_ms().unwrap(),
+        ).unwrap();
+        assert_eq!(output.artifact_id, "output-1");
         pool.shutdown().await;
     }
 
