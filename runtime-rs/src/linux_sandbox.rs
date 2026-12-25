@@ -98,9 +98,27 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             return Err(RuntimeError::InvalidContract("immutable input must be a directory".into()));
         }
 
-        let workspace = &request.writable_overlay;
-        fs::create_dir_all(workspace)?;
-        let workspace = fs::canonicalize(workspace)?;
+        if !immutable_input.starts_with(&self.root) {
+            return Err(RuntimeError::Integrity("immutable input must be inside the configured sandbox root".into()));
+        }
+        let job_root = self.root.join(job.to_string());
+        fs::create_dir_all(&job_root)?;
+        let job_root = fs::canonicalize(job_root)?;
+        if !job_root.starts_with(&self.root) || job_root == self.root {
+            return Err(RuntimeError::Integrity("sandbox job directory escaped its configured root".into()));
+        }
+        let attempt_root = job_root.join(attempt.to_string());
+        fs::create_dir_all(&attempt_root)?;
+        let attempt_root = fs::canonicalize(attempt_root)?;
+        if !attempt_root.starts_with(&self.root) || attempt_root == self.root {
+            return Err(RuntimeError::Integrity("sandbox attempt directory escaped its configured root".into()));
+        }
+        let expected_workspace = attempt_root.join("workspace");
+        if request.writable_overlay != expected_workspace {
+            return Err(RuntimeError::Integrity("sandbox workspace path does not match its job/attempt identity".into()));
+        }
+        fs::create_dir_all(&expected_workspace)?;
+        let workspace = fs::canonicalize(expected_workspace)?;
         if !workspace.starts_with(&self.root) || workspace == self.root {
             return Err(RuntimeError::Integrity("sandbox workspace escaped its configured root".into()));
         }
@@ -124,7 +142,8 @@ impl SandboxAdapter for LinuxSandboxAdapter {
                 "uts-namespace".into(),
                 "network-namespace-deny-all".into(),
                 "read-only-immutable-input".into(),
-                "private-writable-workspace".into(),
+                "private-tmpfs-workspace-quota".into(),
+                "read-only-runtime-mounts".into(),
                 "prlimit-address-space".into(),
                 "prlimit-cpu-time".into(),
                 "prlimit-process-count".into(),
@@ -207,6 +226,9 @@ impl LinuxSandboxWorkload {
             .arg("--die-with-parent")
             .arg("--new-session")
             .arg("--unshare-all")
+            .arg("--dir").arg("/etc")
+            .arg("--dir").arg("/etc/ssl")
+            .arg("--dir").arg("/input")
             .arg("--ro-bind").arg("/usr").arg("/usr")
             .arg("--ro-bind").arg("/bin").arg("/bin")
             .arg("--dev").arg("/dev")
@@ -230,7 +252,7 @@ impl LinuxSandboxWorkload {
             .arg(&self.executable)
             .args(&self.arguments)
             .arg("--axiom-output")
-            .arg(output)
+            .arg(workspace.join("axiom-output.bin"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/workspace")
