@@ -195,9 +195,11 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             return Err(RuntimeError::Integrity("refusing to remove a path outside the sandbox root".into()));
         }
         if handle.workspace.exists() {
-            let canonical = fs::canonicalize(&handle.workspace)?;
+            let attempt_root = handle.workspace.parent()
+                .ok_or_else(|| RuntimeError::Integrity("sandbox workspace has no attempt parent".into()))?;
+            let canonical = fs::canonicalize(attempt_root)?;
             if !canonical.starts_with(&self.root) || canonical == self.root {
-                return Err(RuntimeError::Integrity("sandbox workspace changed to an unsafe path".into()));
+                return Err(RuntimeError::Integrity("sandbox attempt directory changed to an unsafe path".into()));
             }
             fs::remove_dir_all(canonical)?;
         }
@@ -350,25 +352,27 @@ impl SandboxWorkload for LinuxSandboxWorkload {
         let mut child = command.spawn()
             .map_err(|error| ExecutionError::Backend(format!("failed to start isolated workload: {error}")))?;
 
-        let status = tokio::select! {
-            _ = context.cancelled() => {
+        let waited = tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_millis(request.contract.budget.max_wall_time_ms),
+                child.wait(),
+            ) => Some(result),
+            _ = context.cancelled() => None,
+        };
+        let status = match waited {
+            None => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(ExecutionError::Cancelled);
             }
-            status = tokio::time::timeout(
-                Duration::from_millis(request.contract.budget.max_wall_time_ms),
-                child.wait(),
-            ) => {
-                match status {
-                    Ok(Ok(status)) => status,
-                    Ok(Err(error)) => return Err(ExecutionError::Backend(format!("isolated workload wait failed: {error}"))),
-                    Err(_) => {
-                        // Dropping the child invokes kill_on_drop; bwrap's
-                        // --die-with-parent tears down descendants in its PID namespace.
-                        return Err(ExecutionError::TimedOut);
-                    }
-                }
+            Some(Ok(Ok(status))) => status,
+            Some(Ok(Err(error))) => {
+                return Err(ExecutionError::Backend(format!("isolated workload wait failed: {error}")));
+            }
+            Some(Err(_)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(ExecutionError::TimedOut);
             }
         };
         if !status.success() {
