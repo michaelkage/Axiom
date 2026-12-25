@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     contract::JobContract,
-    execution::{ExecutionError, ExecutionOutput, WorkerPool},
+    execution::{ExecutionBackend, ExecutionError, ExecutionOutput, WorkerPool},
     state::JobState,
     store::{JobSnapshot, JobStore, Lease},
     RuntimeError, RuntimeResult,
@@ -158,6 +158,20 @@ impl LeaseSupervisor {
         verification?;
         release?;
         Ok(result)
+    }
+
+    /// Recover interrupted attempts before exposing a worker pool to new work.
+    /// Call this as the runtime's startup path; the returned leases identify the
+    /// attempts reconciled during boot for diagnostics and audit reporting.
+    pub async fn recover_and_start_pool(
+        store: Arc<JobStore>,
+        backend: Arc<dyn ExecutionBackend>,
+        worker_count: usize,
+        queue_capacity: usize,
+    ) -> RuntimeResult<(WorkerPool, Vec<Lease>)> {
+        let recovered = Self::recover_expired(Arc::clone(&store)).await?;
+        let pool = WorkerPool::start(backend, worker_count, queue_capacity)?;
+        Ok((pool, recovered))
     }
 
     /// Reconcile expired leases during process startup. Run this before dispatching new work.
@@ -318,6 +332,42 @@ mod tests {
         store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
         let lease = store.acquire_lease(contract.job_id, "lease-test", now + 4, 300).unwrap().unwrap();
         (store, lease, contract)
+    }
+
+    struct UnusedBackend;
+
+    #[async_trait]
+    impl ExecutionBackend for UnusedBackend {
+        async fn execute(
+            &self,
+            _request: ExecutionRequest,
+            _context: ExecutionContext,
+        ) -> Result<ExecutionOutput, ExecutionError> {
+            Err(ExecutionError::Backend("test backend should not execute".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_expired_attempts_before_accepting_work() {
+        let (store, lease, _) = store_with_lease();
+        let current = store.get(lease.job_id).unwrap().unwrap();
+        let creating = store.transition_for_lease(
+            &lease, current.sequence, JobState::SandboxCreating, unix_time_ms().unwrap(), "test",
+        ).unwrap();
+        store.transition_for_lease(
+            &lease, creating.sequence, JobState::Executing, unix_time_ms().unwrap(), "test",
+        ).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let (pool, recovered) = LeaseSupervisor::recover_and_start_pool(
+            Arc::clone(&store), Arc::new(UnusedBackend), 1, 1,
+        ).await.unwrap();
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].fencing_token, lease.fencing_token);
+        assert_eq!(store.get(lease.job_id).unwrap().unwrap().state, JobState::Quarantined);
+        store.verify_ledger(lease.job_id).unwrap();
+        pool.shutdown().await;
     }
 
     #[tokio::test]
