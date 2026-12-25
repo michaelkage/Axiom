@@ -15,6 +15,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use tokio_util::sync::CancellationToken;
 
 use crate::{artifacts::ArtifactManifest, store::{JobStore, Lease}, RuntimeError, RuntimeResult};
 
@@ -44,11 +45,46 @@ impl FileArtifactStore {
         &self,
         store: &Arc<JobStore>,
         lease: &Lease,
+        reader: R,
+        snapshot_id: String,
+        media_type: String,
+        max_bytes: u64,
+        now_ms: i64,
+    ) -> RuntimeResult<ArtifactManifest> {
+        self.persist_inner(
+            store, lease, reader, snapshot_id, media_type, max_bytes, now_ms, None,
+        )
+    }
+
+    /// Cancellable variant used by worker execution. Cancellation is checked
+    /// between bounded reads and immediately before publication/binding.
+    pub fn persist_cancellable<R: Read>(
+        &self,
+        store: &Arc<JobStore>,
+        lease: &Lease,
+        reader: R,
+        snapshot_id: String,
+        media_type: String,
+        max_bytes: u64,
+        now_ms: i64,
+        cancellation: CancellationToken,
+    ) -> RuntimeResult<ArtifactManifest> {
+        self.persist_inner(
+            store, lease, reader, snapshot_id, media_type, max_bytes, now_ms,
+            Some(cancellation),
+        )
+    }
+
+    fn persist_inner<R: Read>(
+        &self,
+        store: &Arc<JobStore>,
+        lease: &Lease,
         mut reader: R,
         snapshot_id: String,
         media_type: String,
         max_bytes: u64,
         now_ms: i64,
+        cancellation: Option<CancellationToken>,
     ) -> RuntimeResult<ArtifactManifest> {
         if snapshot_id.is_empty() || media_type.is_empty() || max_bytes == 0 {
             return Err(RuntimeError::InvalidContract("artifact metadata and non-zero byte limit are required".into()));
@@ -59,7 +95,7 @@ impl FileArtifactStore {
             .map_err(|e| RuntimeError::Integrity(format!("artifact temporary file creation failed: {e}")))?;
         let result = self.write_and_publish(
             store, lease, &mut reader, file, &temporary,
-            snapshot_id, media_type, max_bytes, now_ms,
+            snapshot_id, media_type, max_bytes, now_ms, cancellation,
         );
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -78,14 +114,21 @@ impl FileArtifactStore {
         media_type: String,
         max_bytes: u64,
         now_ms: i64,
+        cancellation: Option<CancellationToken>,
     ) -> RuntimeResult<ArtifactManifest> {
         let mut hasher = Sha256::new();
         let mut total = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         loop {
+            if cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return Err(RuntimeError::Cancelled);
+            }
             let read = reader.read(&mut buffer)
                 .map_err(|e| RuntimeError::Integrity(format!("artifact stream read failed: {e}")))?;
             if read == 0 { break; }
+            if cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return Err(RuntimeError::Cancelled);
+            }
             total = total.checked_add(read as u64)
                 .ok_or_else(|| RuntimeError::Integrity("artifact size overflow".into()))?;
             if total > max_bytes {
@@ -95,6 +138,9 @@ impl FileArtifactStore {
             file.write_all(&buffer[..read])
                 .map_err(|e| RuntimeError::Integrity(format!("artifact write failed: {e}")))?;
             hasher.update(&buffer[..read]);
+        }
+        if cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(RuntimeError::Cancelled);
         }
         file.sync_all().map_err(|e| RuntimeError::Integrity(format!("artifact fsync failed: {e}")))?;
         drop(file);
@@ -119,6 +165,10 @@ impl FileArtifactStore {
         File::open(&self.root)
             .and_then(|directory| directory.sync_all())
             .map_err(|e| RuntimeError::Integrity(format!("artifact directory fsync failed: {e}")))?;
+
+        if cancellation.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(RuntimeError::Cancelled);
+        }
 
         // Recheck ownership after filesystem publication. A lease lost during
         // the final fsync leaves only an unreferenced immutable blob.
