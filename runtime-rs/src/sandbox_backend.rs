@@ -140,3 +140,163 @@ impl ExecutionBackend for SandboxedExecutionBackend {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        contract::{
+            AcceptanceCriterion, CommitMode, CriterionKind, FilesystemIsolation,
+            IsolationPolicy, JobContract, NetworkIsolation, ResourceBudget, Trigger,
+        },
+        durability::LeaseSupervisor,
+        sandbox::SandboxHandle,
+        state::JobState,
+        store::JobStore,
+    };
+    use std::{collections::BTreeMap, io::Cursor, sync::atomic::{AtomicUsize, Ordering}, time::SystemTime};
+    use uuid::Uuid;
+
+    struct TestAdapter {
+        terminated: Arc<AtomicUsize>,
+        destroyed: Arc<AtomicUsize>,
+    }
+
+    impl SandboxAdapter for TestAdapter {
+        fn create(&self, request: &SandboxRequest) -> RuntimeResult<SandboxHandle> {
+            Ok(SandboxHandle {
+                id: "test-sandbox".into(),
+                workspace: request.writable_overlay.clone(),
+                platform_profile: "test-only".into(),
+                enforced_controls: vec!["test-isolation".into()],
+            })
+        }
+
+        fn enforce_limits(
+            &self,
+            _handle: &SandboxHandle,
+            limits: &ResourceBudget,
+        ) -> RuntimeResult<()> {
+            if limits.max_memory_bytes == 0 || limits.max_wall_time_ms == 0 {
+                return Err(RuntimeError::InvalidContract("test limits must be non-zero".into()));
+            }
+            Ok(())
+        }
+
+        fn terminate(&self, _handle: &SandboxHandle) -> RuntimeResult<()> {
+            self.terminated.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn destroy(&self, _handle: &SandboxHandle) -> RuntimeResult<()> {
+            self.destroyed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestWorkload;
+
+    #[async_trait]
+    impl SandboxWorkload for TestWorkload {
+        async fn run(
+            &self,
+            _request: &ExecutionRequest,
+            _sandbox: &SandboxHandle,
+            context: &ExecutionContext,
+        ) -> Result<SandboxOutput, ExecutionError> {
+            if context.is_cancelled() {
+                return Err(ExecutionError::Cancelled);
+            }
+            Ok(SandboxOutput {
+                reader: Box::new(Cursor::new(b"sandboxed result".to_vec())),
+                snapshot_id: "sandbox-output".into(),
+                media_type: "text/plain".into(),
+            })
+        }
+    }
+
+    fn test_contract(now: i64) -> JobContract {
+        JobContract {
+            schema_version: 1,
+            job_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            tenant_id: "sandbox-test".into(),
+            created_at_ms: now,
+            expires_at_ms: None,
+            description: "sandbox backend integration".into(),
+            desired_outcome: serde_json::json!({"artifact": true}),
+            plugin_id: "test.plugin".into(),
+            plugin_version: "1".into(),
+            trigger: Trigger::Immediate,
+            budget: ResourceBudget {
+                max_wall_time_ms: 30_000,
+                max_cpu_time_ms: 30_000,
+                max_memory_bytes: 1024 * 1024,
+                max_storage_bytes: 1024 * 1024,
+                max_network_bytes: 0,
+                max_tokens: 0,
+                max_processes: 1,
+                max_concurrent_children: 0,
+                max_retries: 0,
+            },
+            isolation: IsolationPolicy {
+                filesystem: FilesystemIsolation::Ephemeral,
+                network: NetworkIsolation::Deny,
+                allow_production_writes: false,
+            },
+            max_attempts: 1,
+            criteria: vec![AcceptanceCriterion {
+                id: "artifact".into(),
+                kind: CriterionKind::ArtifactIntegrity,
+                configuration: serde_json::json!({}),
+                required: true,
+            }],
+            commit_mode: CommitMode::Never,
+            target: "test".into(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    fn unix_ms() -> i64 {
+        SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+    }
+
+    #[tokio::test]
+    async fn durable_runner_composes_sandbox_workload_and_artifact_storage() {
+        let now = unix_ms();
+        let contract = test_contract(now);
+        let store = Arc::new(JobStore::open_in_memory(vec![0x41; 32]).unwrap());
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "sandbox-test", now + 4, 60_000).unwrap().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = Arc::new(FileArtifactStore::open(directory.path().join("artifacts")).unwrap());
+        let terminated = Arc::new(AtomicUsize::new(0));
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(SandboxedExecutionBackend::new(
+            Arc::new(TestAdapter {
+                terminated: Arc::clone(&terminated),
+                destroyed: Arc::clone(&destroyed),
+            }),
+            Arc::new(TestWorkload),
+            artifacts,
+            directory.path().join("workspaces"),
+        ));
+        let pool = crate::execution::WorkerPool::start(backend, 1, 1).unwrap();
+
+        let output = LeaseSupervisor::run_leased(
+            &pool, Arc::clone(&store), lease.clone(), 1_000, contract,
+        ).await.unwrap().unwrap();
+
+        assert_eq!(output.size_bytes, b"sandboxed result".len() as u64);
+        assert_eq!(output.artifact_id, "sandbox-output");
+        assert_eq!(terminated.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get(lease.job_id).unwrap().unwrap().state, JobState::OutputSealed);
+        store.verify_ledger(lease.job_id).unwrap();
+        pool.shutdown().await;
+    }
+}
