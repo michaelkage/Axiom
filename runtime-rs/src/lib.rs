@@ -14,6 +14,7 @@ pub mod durability;
 pub mod execution;
 pub mod ledger;
 pub mod sandbox;
+pub mod sandbox_backend;
 pub mod scheduler;
 pub mod state;
 pub mod store;
