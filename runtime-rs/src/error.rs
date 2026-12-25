@@ -14,6 +14,8 @@ pub enum RuntimeError {
     JobNotFound,
     #[error("lease is missing, expired, or fenced by a newer worker")]
     LeaseLost,
+    #[error("operation was cancelled")]
+    Cancelled,
     #[error("verification proof is invalid or does not match the sealed output")]
     InvalidProof,
     #[error("integrity check failed: {0}")]
