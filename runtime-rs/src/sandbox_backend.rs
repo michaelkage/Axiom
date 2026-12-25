@@ -63,7 +63,7 @@ impl Drop for SandboxCleanupGuard {
             let _ = cleanup_platform_sandbox(adapter, handle);
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(cleanup);
+            let _ = runtime.spawn_blocking(cleanup);
         } else {
             std::thread::spawn(cleanup);
         }
@@ -154,7 +154,7 @@ impl ExecutionBackend for SandboxedExecutionBackend {
             request.contract.budget.clone(),
         ).await.map_err(|error| ExecutionError::Backend(error.to_string()))?;
 
-        let mut cleanup_guard = SandboxCleanupGuard::new(Arc::clone(&self.adapter), sandbox);
+        let mut cleanup_guard = SandboxCleanupGuard::new(Arc::clone(&self.adapter), sandbox.clone());
         let result = async {
             if context.is_cancelled() {
                 return Err(ExecutionError::Cancelled);
