@@ -160,6 +160,14 @@ impl LeaseSupervisor {
         Ok(result)
     }
 
+    /// Reconcile expired leases during process startup. Run this before dispatching new work.
+    pub async fn recover_expired(store: Arc<JobStore>) -> RuntimeResult<Vec<Lease>> {
+        let now = unix_time_ms()?;
+        tokio::task::spawn_blocking(move || store.recover_expired_leases(now))
+            .await
+            .map_err(|error| RuntimeError::Integrity(format!("lease recovery task failed: {error}")))?
+    }
+
     pub fn lease_lost(&self) -> CancellationToken {
         self.lost.clone()
     }
