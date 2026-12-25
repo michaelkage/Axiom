@@ -115,7 +115,13 @@ impl ExecutionContext {
             )
         }).await.map_err(|error| {
             ExecutionError::Backend(format!("artifact persistence task failed: {error}"))
-        })?.map_err(|error| ExecutionError::Backend(error.to_string()))?;
+        })?.map_err(|error| match error {
+            RuntimeError::LeaseLost => ExecutionError::Cancelled,
+            RuntimeError::InvalidContract(message)
+                if message.contains("exceeds execution storage budget") =>
+                    ExecutionError::OutputLimitExceeded,
+            other => ExecutionError::Backend(other.to_string()),
+        })?;
         if self.cancellation.is_cancelled() {
             return Err(ExecutionError::Cancelled);
         }
