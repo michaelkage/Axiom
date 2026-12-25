@@ -15,6 +15,7 @@ pub struct SandboxRequest {
 pub struct SandboxHandle {
     pub id: String,
     pub workspace: PathBuf,
+    pub immutable_input: PathBuf,
     pub platform_profile: String,
     pub enforced_controls: Vec<String>,
 }
