@@ -4,7 +4,7 @@
 //! Backends must dispatch through a real platform sandbox before executing
 //! untrusted workloads.
 
-use std::{sync::Arc, time::Duration};
+use std::{io::Read, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::{
@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    artifacts::ArtifactManifest,
+    artifact_store::FileArtifactStore,
     contract::JobContract,
     state::JobState,
     store::{JobSnapshot, JobStore, Lease},
@@ -80,6 +82,51 @@ impl ExecutionContext {
     /// this while streaming, before committing bytes to durable storage.
     pub fn max_output_bytes(&self) -> u64 {
         self.max_output_bytes
+    }
+
+    /// Stream an output artifact into the durable content-addressed store.
+    /// The store and lease are taken from this execution's private ownership
+    /// context; callers cannot substitute another job's lease. Publication is
+    /// accepted only while this exact attempt is live and EXECUTING.
+    pub async fn persist_artifact<R>(
+        &self,
+        artifacts: Arc<FileArtifactStore>,
+        reader: R,
+        snapshot_id: String,
+        media_type: String,
+    ) -> Result<ExecutionOutput, ExecutionError>
+    where
+        R: Read + Send + 'static,
+    {
+        if self.cancellation.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+        let ownership = self.ownership.as_ref().ok_or_else(|| {
+            ExecutionError::Backend("durable artifact persistence requires submit_durable".into())
+        })?;
+        let max_bytes = self.max_output_bytes;
+        let store = Arc::clone(&ownership.store);
+        let lease = ownership.lease.clone();
+        let now = execution_unix_time_ms()
+            .map_err(|error| ExecutionError::Backend(error.to_string()))?;
+        let manifest: ArtifactManifest = tokio::task::spawn_blocking(move || {
+            artifacts.persist(
+                &store, &lease, reader, snapshot_id, media_type, max_bytes, now,
+            )
+        }).await.map_err(|error| {
+            ExecutionError::Backend(format!("artifact persistence task failed: {error}"))
+        })?.map_err(|error| ExecutionError::Backend(error.to_string()))?;
+        if self.cancellation.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+        let digest = manifest.artifact_digest.strip_prefix("sha256:")
+            .unwrap_or(&manifest.artifact_digest).to_owned();
+        Ok(ExecutionOutput {
+            artifact_id: manifest.snapshot_id,
+            digest,
+            size_bytes: manifest.size_bytes,
+            media_type: manifest.media_type,
+        })
     }
 
     /// Persist a lifecycle transition under this execution's exact lease and
