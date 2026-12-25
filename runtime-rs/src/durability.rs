@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     contract::JobContract,
-    execution::{ExecutionBackend, ExecutionError, ExecutionOutput, WorkerPool},
+    execution::{ExecutionError, ExecutionOutput, WorkerPool},
     state::JobState,
     store::{JobSnapshot, JobStore, Lease},
     RuntimeError, RuntimeResult,
@@ -165,7 +165,7 @@ impl LeaseSupervisor {
     /// attempts reconciled during boot for diagnostics and audit reporting.
     pub async fn recover_and_start_pool(
         store: Arc<JobStore>,
-        backend: Arc<dyn ExecutionBackend>,
+        backend: Arc<dyn crate::execution::ExecutionBackend>,
         worker_count: usize,
         queue_capacity: usize,
     ) -> RuntimeResult<(WorkerPool, Vec<Lease>)> {
