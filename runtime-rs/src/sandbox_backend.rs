@@ -258,6 +258,21 @@ mod tests {
         }
     }
 
+    struct WaitingWorkload;
+
+    #[async_trait]
+    impl SandboxWorkload for WaitingWorkload {
+        async fn run(
+            &self,
+            _request: &ExecutionRequest,
+            _sandbox: &SandboxHandle,
+            context: &ExecutionContext,
+        ) -> Result<SandboxOutput, ExecutionError> {
+            context.cancelled().await;
+            Err(ExecutionError::Cancelled)
+        }
+    }
+
     fn test_contract(now: i64) -> JobContract {
         JobContract {
             schema_version: 1,
@@ -302,6 +317,51 @@ mod tests {
 
     fn unix_ms() -> i64 {
         SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+    }
+
+    #[tokio::test]
+    async fn timed_out_execution_still_terminates_and_destroys_sandbox() {
+        let now = unix_ms();
+        let mut contract = test_contract(now);
+        contract.budget.max_wall_time_ms = 20;
+        let store = Arc::new(JobStore::open_in_memory(vec![0x42; 32]).unwrap());
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "sandbox-timeout", now + 4, 60_000).unwrap().unwrap();
+        store.transition_for_lease(&lease, snapshot.sequence, JobState::SandboxCreating, now + 5, "test").unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = Arc::new(FileArtifactStore::open(directory.path().join("artifacts")).unwrap());
+        let terminated = Arc::new(AtomicUsize::new(0));
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(SandboxedExecutionBackend::new(
+            Arc::new(TestAdapter {
+                terminated: Arc::clone(&terminated),
+                destroyed: Arc::clone(&destroyed),
+            }),
+            Arc::new(WaitingWorkload),
+            artifacts,
+            directory.path().join("workspaces"),
+        ));
+        let pool = crate::execution::WorkerPool::start(backend, 1, 1).unwrap();
+        let handle = pool.submit_durable(
+            contract,
+            lease,
+            store,
+            tokio_util::sync::CancellationToken::new(),
+        ).await.unwrap();
+
+        assert_eq!(handle.result().await.unwrap_err(), ExecutionError::TimedOut);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while terminated.load(Ordering::SeqCst) == 0 || destroyed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(terminated.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+        pool.shutdown().await;
     }
 
     #[tokio::test]
