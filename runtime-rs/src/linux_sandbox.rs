@@ -1,0 +1,305 @@
+//! Linux execution isolation using Bubblewrap and prlimit.
+//!
+//! This adapter deliberately supports only ephemeral filesystems, a fully
+//! denied network namespace, and no production writes. It fails closed when
+//! Bubblewrap/user namespaces or prlimit are unavailable. Workloads must use
+//! LinuxSandboxWorkload; arbitrary SandboxWorkload implementations can bypass
+//! the launcher and must never be registered for untrusted jobs.
+
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use tokio::process::Command;
+
+use crate::{
+    contract::{FilesystemIsolation, NetworkIsolation, ResourceBudget},
+    execution::{ExecutionError, ExecutionRequest, ExecutionContext},
+    sandbox::{SandboxAdapter, SandboxHandle, SandboxRequest},
+    sandbox_backend::{SandboxOutput, SandboxWorkload},
+    RuntimeError, RuntimeResult,
+};
+
+#[derive(Clone, Debug)]
+pub struct LinuxSandboxConfig {
+    pub workspace_root: PathBuf,
+    pub bubblewrap: PathBuf,
+    pub prlimit: PathBuf,
+}
+
+impl LinuxSandboxConfig {
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            bubblewrap: PathBuf::from("bwrap"),
+            prlimit: PathBuf::from("prlimit"),
+        }
+    }
+}
+
+pub struct LinuxSandboxAdapter {
+    config: LinuxSandboxConfig,
+    root: PathBuf,
+}
+
+impl LinuxSandboxAdapter {
+    pub fn new(config: LinuxSandboxConfig) -> RuntimeResult<Self> {
+        fs::create_dir_all(&config.workspace_root)?;
+        let root = fs::canonicalize(&config.workspace_root)?;
+        Ok(Self { config, root })
+    }
+
+    fn require_policy(request: &SandboxRequest) -> RuntimeResult<()> {
+        if request.isolation.filesystem != FilesystemIsolation::Ephemeral {
+            return Err(RuntimeError::InvalidContract(
+                "Linux Bubblewrap adapter supports only ephemeral filesystem isolation".into(),
+            ));
+        }
+        if request.isolation.network != NetworkIsolation::Deny {
+            return Err(RuntimeError::InvalidContract(
+                "Linux Bubblewrap adapter supports only complete network denial".into(),
+            ));
+        }
+        if request.isolation.allow_production_writes {
+            return Err(RuntimeError::InvalidContract(
+                "production writes are prohibited in the Linux sandbox".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn executable_available(path: &Path) -> bool {
+        if path.components().count() > 1 || path.is_absolute() {
+            return path.is_file();
+        }
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .any(|directory| directory.join(path).is_file())
+    }
+}
+
+impl SandboxAdapter for LinuxSandboxAdapter {
+    fn create(&self, request: &SandboxRequest) -> RuntimeResult<SandboxHandle> {
+        Self::require_policy(request)?;
+        let job = uuid::Uuid::parse_str(&request.job_id)
+            .map_err(|_| RuntimeError::InvalidContract("invalid sandbox job UUID".into()))?;
+        let attempt = uuid::Uuid::parse_str(&request.attempt_id)
+            .map_err(|_| RuntimeError::InvalidContract("invalid sandbox attempt UUID".into()))?;
+        let immutable_input = fs::canonicalize(&request.immutable_input)
+            .map_err(|error| RuntimeError::Integrity(format!("immutable input is unavailable: {error}")))?;
+        if !immutable_input.is_dir() {
+            return Err(RuntimeError::InvalidContract("immutable input must be a directory".into()));
+        }
+
+        let workspace = self.root.join(job.to_string()).join(attempt.to_string());
+        fs::create_dir_all(&workspace)?;
+        let workspace = fs::canonicalize(workspace)?;
+        if !workspace.starts_with(&self.root) || workspace == self.root {
+            return Err(RuntimeError::Integrity("sandbox workspace escaped its configured root".into()));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
+        }
+
+        Ok(SandboxHandle {
+            id: format!("{job}:{attempt}"),
+            workspace,
+            platform_profile: "linux-bubblewrap-ephemeral-deny-network-v1".into(),
+            enforced_controls: vec![
+                "user-namespace".into(),
+                "mount-namespace".into(),
+                "pid-namespace".into(),
+                "ipc-namespace".into(),
+                "uts-namespace".into(),
+                "network-namespace-deny-all".into(),
+                "read-only-immutable-input".into(),
+                "private-writable-workspace".into(),
+                "prlimit-address-space".into(),
+                "prlimit-cpu-time".into(),
+                "prlimit-process-count".into(),
+                "prlimit-per-file-size".into(),
+                "die-with-parent".into(),
+            ],
+        })
+    }
+
+    fn enforce_limits(&self, handle: &SandboxHandle, limits: &ResourceBudget) -> RuntimeResult<()> {
+        if !handle.workspace.starts_with(&self.root)
+            || limits.max_wall_time_ms == 0
+            || limits.max_cpu_time_ms == 0
+            || limits.max_memory_bytes == 0
+            || limits.max_storage_bytes == 0
+            || limits.max_processes == 0
+            || limits.max_network_bytes != 0
+        {
+            return Err(RuntimeError::InvalidContract("unsupported or invalid Linux sandbox resource budget".into()));
+        }
+        if !Self::executable_available(&self.config.bubblewrap) {
+            return Err(RuntimeError::Integrity("Bubblewrap (bwrap) is required for Linux isolation".into()));
+        }
+        if !Self::executable_available(&self.config.prlimit) {
+            return Err(RuntimeError::Integrity("prlimit is required for Linux resource enforcement".into()));
+        }
+        Ok(())
+    }
+
+    // The launcher owns the child process. Its kill-on-drop behavior plus
+    // Bubblewrap's --die-with-parent tears down the isolated process tree.
+    fn terminate(&self, _handle: &SandboxHandle) -> RuntimeResult<()> {
+        Ok(())
+    }
+
+    fn destroy(&self, handle: &SandboxHandle) -> RuntimeResult<()> {
+        if !handle.workspace.starts_with(&self.root) || handle.workspace == self.root {
+            return Err(RuntimeError::Integrity("refusing to remove a path outside the sandbox root".into()));
+        }
+        if handle.workspace.exists() {
+            fs::remove_dir_all(&handle.workspace)?;
+        }
+        Ok(())
+    }
+}
+
+/// Executes a fixed executable and argument vector inside Bubblewrap. No shell
+/// is involved. The executable must write its result to the appended
+/// --axiom-output path; stdout/stderr are not captured into unbounded buffers.
+pub struct LinuxSandboxWorkload {
+    adapter: Arc<LinuxSandboxAdapter>,
+    executable: PathBuf,
+    arguments: Vec<std::ffi::OsString>,
+}
+
+impl LinuxSandboxWorkload {
+    pub fn new(
+        adapter: Arc<LinuxSandboxAdapter>,
+        executable: impl Into<PathBuf>,
+        arguments: Vec<std::ffi::OsString>,
+    ) -> Self {
+        Self { adapter, executable: executable.into(), arguments }
+    }
+
+    fn command(&self, request: &ExecutionRequest, sandbox: &SandboxHandle) -> RuntimeResult<Command> {
+        let input = PathBuf::from("/input");
+        let workspace = PathBuf::from("/workspace");
+        let output = sandbox.workspace.join("axiom-output.bin");
+        let mut command = Command::new(&self.adapter.config.prlimit);
+        let budget = &request.contract.budget;
+        let cpu_seconds = budget.max_cpu_time_ms.saturating_add(999) / 1000;
+        command
+            .arg(format!("--as={}", budget.max_memory_bytes))
+            .arg(format!("--cpu={}", cpu_seconds.max(1)))
+            .arg(format!("--nproc={}", budget.max_processes))
+            .arg(format!("--fsize={}", budget.max_storage_bytes))
+            .arg("--")
+            .arg(&self.adapter.config.bubblewrap)
+            .arg("--die-with-parent")
+            .arg("--new-session")
+            .arg("--unshare-all")
+            .arg("--ro-bind").arg("/usr").arg("/usr")
+            .arg("--ro-bind").arg("/bin").arg("/bin")
+            .arg("--dev").arg("/dev")
+            .arg("--proc").arg("/proc")
+            .arg("--tmpfs").arg("/tmp")
+            .arg("--dir").arg(&workspace)
+            .arg("--bind").arg(&sandbox.workspace).arg(&workspace)
+            .arg("--ro-bind").arg(request.contract.job_id.to_string()).arg(&input);
+
+        // Mount only conventional runtime libraries and certificate material
+        // when present. No home directory, host /etc, credentials, or sockets.
+        for path in ["/lib", "/lib64", "/etc/ssl/certs", "/etc/ld.so.cache"] {
+            if Path::new(path).exists() {
+                command.arg("--ro-bind").arg(path).arg(path);
+            }
+        }
+        command
+            .arg("--chdir").arg(&workspace)
+            .arg("--")
+            .arg(&self.executable)
+            .args(&self.arguments)
+            .arg("--axiom-output")
+            .arg(output)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("LANG", "C.UTF-8")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        Ok(command)
+    }
+}
+
+#[async_trait]
+impl SandboxWorkload for LinuxSandboxWorkload {
+    async fn run(
+        &self,
+        request: &ExecutionRequest,
+        sandbox: &SandboxHandle,
+        context: &ExecutionContext,
+    ) -> Result<SandboxOutput, ExecutionError> {
+        if context.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+        if !LinuxSandboxAdapter::executable_available(&self.executable) {
+            return Err(ExecutionError::Backend("configured workload executable is unavailable".into()));
+        }
+
+        let output_path = sandbox.workspace.join("axiom-output.bin");
+        let _ = fs::remove_file(&output_path);
+        let mut command = self.command(request, sandbox)
+            .map_err(|error| ExecutionError::Backend(error.to_string()))?;
+        let mut child = command.spawn()
+            .map_err(|error| ExecutionError::Backend(format!("failed to start isolated workload: {error}")))?;
+
+        let status = tokio::select! {
+            _ = context.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(ExecutionError::Cancelled);
+            }
+            status = tokio::time::timeout(
+                Duration::from_millis(request.contract.budget.max_wall_time_ms),
+                child.wait(),
+            ) => {
+                match status {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(error)) => return Err(ExecutionError::Backend(format!("isolated workload wait failed: {error}"))),
+                    Err(_) => {
+                        // Dropping the child invokes kill_on_drop; bwrap's
+                        // --die-with-parent tears down descendants in its PID namespace.
+                        return Err(ExecutionError::TimedOut);
+                    }
+                }
+            }
+        };
+        if !status.success() {
+            return Err(ExecutionError::Backend(format!("isolated workload exited with status {status}")));
+        }
+
+        let file = fs::File::open(&output_path)
+            .map_err(|error| ExecutionError::Backend(format!("isolated workload did not produce its output file: {error}")))?;
+        let size = file.metadata()
+            .map_err(|error| ExecutionError::Backend(format!("cannot inspect workload output: {error}")))?
+            .len();
+        if size > request.contract.budget.max_storage_bytes {
+            return Err(ExecutionError::OutputLimitExceeded);
+        }
+
+        Ok(SandboxOutput {
+            reader: Box::new(file) as Box<dyn Read + Send>,
+            snapshot_id: format!("linux-output-{}", request.attempt_id),
+            media_type: "application/octet-stream".into(),
+        })
+    }
+}
