@@ -8,8 +8,6 @@
 use std::{io::Read, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
-use uuid::Uuid;
-
 use crate::{
     artifact_store::FileArtifactStore,
     execution::{ExecutionBackend, ExecutionContext, ExecutionError, ExecutionOutput, ExecutionRequest},
@@ -60,7 +58,7 @@ impl SandboxedExecutionBackend {
     ) -> RuntimeResult<SandboxHandle> {
         let adapter = Arc::clone(&self.adapter);
         tokio::task::spawn_blocking(move || {
-            let mut handle = adapter.create(&request)?;
+            let handle = adapter.create(&request)?;
             if let Err(error) = adapter.enforce_limits(&handle, &limits) {
                 let _ = adapter.terminate(&handle);
                 let _ = adapter.destroy(&handle);
