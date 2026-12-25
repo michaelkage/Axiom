@@ -328,6 +328,54 @@ mod tests {
         ).unwrap();
     }
 
+    struct CancellingReader {
+        token: CancellationToken,
+        emitted: bool,
+    }
+
+    impl Read for CancellingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.emitted || buffer.is_empty() {
+                return Ok(0);
+            }
+            let bytes = b"partial";
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            self.emitted = true;
+            self.token.cancel();
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn cancellation_during_streaming_removes_partial_artifact() {
+        let now = unix_time_ms().unwrap();
+        let store = Arc::new(JobStore::open_in_memory(vec![8; 32]).unwrap());
+        let contract = test_contract(now);
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "cancel-test", now + 4, 60_000).unwrap().unwrap();
+        snapshot = store.transition_for_lease(&lease, snapshot.sequence, JobState::SandboxCreating, now + 5, "test").unwrap();
+        store.transition_for_lease(&lease, snapshot.sequence, JobState::Executing, now + 6, "test").unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = FileArtifactStore::open(directory.path()).unwrap();
+        let token = CancellationToken::new();
+        let result = artifacts.persist_cancellable(
+            &store,
+            &lease,
+            CancellingReader { token: token.clone(), emitted: false },
+            "cancelled-output".into(),
+            "text/plain".into(),
+            1024,
+            now + 7,
+            token,
+        );
+        assert!(matches!(result, Err(RuntimeError::Cancelled)));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn garbage_collector_removes_only_old_unreferenced_files() {
         let directory = tempfile::tempdir().unwrap();
