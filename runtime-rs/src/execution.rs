@@ -105,18 +105,19 @@ impl ExecutionContext {
             ExecutionError::Backend("durable artifact persistence requires submit_durable".into())
         })?;
         let max_bytes = self.max_output_bytes;
+        let cancellation = self.cancellation.clone();
         let store = Arc::clone(&ownership.store);
         let lease = ownership.lease.clone();
         let now = execution_unix_time_ms()
             .map_err(|error| ExecutionError::Backend(error.to_string()))?;
         let manifest: ArtifactManifest = tokio::task::spawn_blocking(move || {
-            artifacts.persist(
-                &store, &lease, reader, snapshot_id, media_type, max_bytes, now,
+            artifacts.persist_cancellable(
+                &store, &lease, reader, snapshot_id, media_type, max_bytes, now, cancellation,
             )
         }).await.map_err(|error| {
             ExecutionError::Backend(format!("artifact persistence task failed: {error}"))
         })?.map_err(|error| match error {
-            RuntimeError::LeaseLost => ExecutionError::Cancelled,
+            RuntimeError::LeaseLost | RuntimeError::Cancelled => ExecutionError::Cancelled,
             RuntimeError::InvalidContract(message)
                 if message.contains("exceeds execution storage budget") =>
                     ExecutionError::OutputLimitExceeded,
