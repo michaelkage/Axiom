@@ -13,6 +13,7 @@ pub mod error;
 pub mod durability;
 pub mod execution;
 pub mod ledger;
+#[cfg(target_os = "linux")]
 pub mod linux_sandbox;
 pub mod sandbox;
 pub mod sandbox_backend;
