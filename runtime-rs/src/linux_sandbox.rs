@@ -163,7 +163,10 @@ impl SandboxAdapter for LinuxSandboxAdapter {
                 "read-only-runtime-mounts".into(),
                 "prlimit-address-space".into(),
                 "prlimit-cpu-time".into(),
-                "prlimit-process-count".into(),
+                "cgroup-v2-pids-max".into(),
+                "cgroup-v2-memory-max".into(),
+                "cgroup-v2-cpu-max".into(),
+                "cgroup-v2-kill".into(),
                 "prlimit-per-file-size".into(),
                 "die-with-parent".into(),
             ],
@@ -257,7 +260,7 @@ impl LinuxSandboxWorkload {
             .ok_or_else(|| RuntimeError::Integrity("sandbox handle has no cgroup path".into()))?;
         let mut command = Command::new(&self.adapter.config.cgroup_exec);
         command.arg(cgroup).arg("--").arg(&self.adapter.config.prlimit)
-            .env("AXIOM_CGROUP_ROOT", self.adapter.cgroups.delegated_root());
+            ;
         let budget = &request.contract.budget;
         let cpu_seconds = budget.max_cpu_time_ms.saturating_add(999) / 1000;
         command
@@ -298,6 +301,7 @@ impl LinuxSandboxWorkload {
             .arg("--axiom-output")
             .arg(workspace.join("axiom-output.bin"))
             .env_clear()
+            .env("AXIOM_CGROUP_ROOT", self.adapter.cgroups.delegated_root())
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/workspace")
             .env("TMPDIR", "/workspace/tmp")
