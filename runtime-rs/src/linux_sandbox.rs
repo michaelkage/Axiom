@@ -31,6 +31,8 @@ pub struct LinuxSandboxConfig {
     pub workspace_root: PathBuf,
     pub bubblewrap: PathBuf,
     pub prlimit: PathBuf,
+    pub cgroup_root: PathBuf,
+    pub cgroup_exec: PathBuf,
 }
 
 impl LinuxSandboxConfig {
@@ -39,6 +41,8 @@ impl LinuxSandboxConfig {
             workspace_root: workspace_root.into(),
             bubblewrap: PathBuf::from("bwrap"),
             prlimit: PathBuf::from("prlimit"),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup/axiom"),
+            cgroup_exec: PathBuf::from("axiom-cgroup-exec"),
         }
     }
 }
@@ -46,6 +50,7 @@ impl LinuxSandboxConfig {
 pub struct LinuxSandboxAdapter {
     config: LinuxSandboxConfig,
     root: PathBuf,
+    cgroups: crate::linux_cgroup::CgroupV2,
 }
 
 impl LinuxSandboxAdapter {
@@ -57,7 +62,8 @@ impl LinuxSandboxAdapter {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         }
-        Ok(Self { config, root })
+        let cgroups = crate::linux_cgroup::CgroupV2::new(&config.cgroup_root)?;
+        Ok(Self { config, root, cgroups })
     }
 
     fn require_policy(request: &SandboxRequest) -> RuntimeResult<()> {
@@ -138,9 +144,11 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
         }
 
+        let cgroup = self.cgroups.create(&attempt.to_string(), &request.budget)?;
         Ok(SandboxHandle {
             id: format!("{job}:{attempt}"),
             workspace,
+            cgroup_path: Some(cgroup.path().to_path_buf()),
             platform_profile: "linux-bubblewrap-ephemeral-deny-network-v1".into(),
             immutable_input,
             enforced_controls: vec![
@@ -165,6 +173,7 @@ impl SandboxAdapter for LinuxSandboxAdapter {
     fn enforce_limits(&self, handle: &SandboxHandle, limits: &ResourceBudget) -> RuntimeResult<()> {
         if !handle.workspace.starts_with(&self.root)
             || !handle.immutable_input.starts_with(&self.root)
+            || handle.cgroup_path.as_ref().is_none_or(|path| !path.starts_with(self.cgroups.delegated_root()))
             || limits.max_wall_time_ms == 0
             || limits.max_cpu_time_ms == 0
             || limits.max_memory_bytes == 0
@@ -181,18 +190,32 @@ impl SandboxAdapter for LinuxSandboxAdapter {
         if !Self::executable_available(&self.config.prlimit) {
             return Err(RuntimeError::Integrity("prlimit is required for Linux resource enforcement".into()));
         }
+        if !Self::executable_available(&self.config.cgroup_exec) {
+            return Err(RuntimeError::Integrity("axiom-cgroup-exec helper is required for race-free cgroup entry".into()));
+        }
         Ok(())
     }
 
     // The launcher owns the child process. Its kill-on-drop behavior plus
     // Bubblewrap's --die-with-parent tears down the isolated process tree.
-    fn terminate(&self, _handle: &SandboxHandle) -> RuntimeResult<()> {
-        Ok(())
+    fn terminate(&self, handle: &SandboxHandle) -> RuntimeResult<()> {
+        let path = handle.cgroup_path.as_ref()
+            .ok_or_else(|| RuntimeError::Integrity("sandbox handle has no cgroup ownership".into()))?;
+        let lease = crate::linux_cgroup::CgroupLease::from_path(
+            self.cgroups.delegated_root().to_path_buf(), path.clone(),
+        )?;
+        lease.kill_all()
     }
 
     fn destroy(&self, handle: &SandboxHandle) -> RuntimeResult<()> {
         if !handle.workspace.starts_with(&self.root) || handle.workspace == self.root {
             return Err(RuntimeError::Integrity("refusing to remove a path outside the sandbox root".into()));
+        }
+        if let Some(path) = &handle.cgroup_path {
+            let lease = crate::linux_cgroup::CgroupLease::from_path(
+                self.cgroups.delegated_root().to_path_buf(), path.clone(),
+            )?;
+            lease.destroy()?;
         }
         if handle.workspace.exists() {
             let attempt_root = handle.workspace.parent()
@@ -230,7 +253,11 @@ impl LinuxSandboxWorkload {
         let workspace = PathBuf::from("/workspace");
         let host_output = sandbox.workspace.join("axiom-output.bin");
         fs::File::create(&host_output)?;
-        let mut command = Command::new(&self.adapter.config.prlimit);
+        let cgroup = sandbox.cgroup_path.as_ref()
+            .ok_or_else(|| RuntimeError::Integrity("sandbox handle has no cgroup path".into()))?;
+        let mut command = Command::new(&self.adapter.config.cgroup_exec);
+        command.arg(cgroup).arg("--").arg(&self.adapter.config.prlimit)
+            .env("AXIOM_CGROUP_ROOT", self.adapter.cgroups.delegated_root());
         let budget = &request.contract.budget;
         let cpu_seconds = budget.max_cpu_time_ms.saturating_add(999) / 1000;
         command
