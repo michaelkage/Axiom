@@ -22,15 +22,9 @@ pub struct SandboxHandle {
     pub enforced_controls: Vec<String>,
 }
 
-/// Private sealing prevents downstream crates from supplying an adapter that
-/// claims isolation without enforcing the operating-system boundary.
-pub(crate) mod sealed {
-    pub trait Sealed {}
-}
-
 /// Implementations must report actual controls. A platform adapter must fail
 /// closed when a requested isolation guarantee is unavailable.
-pub trait SandboxAdapter: sealed::Sealed + Send + Sync {
+pub trait SandboxAdapter: Send + Sync {
     fn create(&self, request: &SandboxRequest) -> RuntimeResult<SandboxHandle>;
     fn enforce_limits(&self, handle: &SandboxHandle, limits: &crate::contract::ResourceBudget) -> RuntimeResult<()>;
     fn terminate(&self, handle: &SandboxHandle) -> RuntimeResult<()>;

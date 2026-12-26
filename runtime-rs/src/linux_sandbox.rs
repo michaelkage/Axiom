@@ -116,8 +116,6 @@ fn resolve_executable(path: &Path) -> RuntimeResult<PathBuf> {
     Ok(candidate)
 }
 
-impl crate::sandbox::sealed::Sealed for LinuxSandboxAdapter {}
-
 impl SandboxAdapter for LinuxSandboxAdapter {
     fn create(&self, request: &SandboxRequest) -> RuntimeResult<SandboxHandle> {
         Self::require_policy(request)?;
@@ -383,8 +381,6 @@ mod tests {
         assert!(LinuxSandboxAdapter::require_policy(&request()).is_ok());
     }
 }
-
-impl crate::sandbox_backend::sealed::Sealed for LinuxSandboxWorkload {}
 
 #[async_trait]
 impl SandboxWorkload for LinuxSandboxWorkload {
