@@ -24,7 +24,11 @@ This directory contains the Rust execution kernel for Axiom's outcome-driven run
 
 ## Build and test
 
+Build and install the trusted Linux cgroup-entry helper alongside the runtime binary; set `LinuxSandboxConfig::cgroup_exec` to its absolute path. The configured cgroup root must be an existing delegated cgroup-v2 subtree with `memory`, `cpu`, and `pids` enabled for children.
+
 ```sh
+cargo build --release --bin axiom-cgroup-exec
+
 cargo fmt --all -- --check
 cargo test --all-targets
 cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious
