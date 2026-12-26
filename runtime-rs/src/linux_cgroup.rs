@@ -74,9 +74,14 @@ impl CgroupV2 {
             // permit more than the declared total CPU budget. The worker
             // supervisor remains responsible for the hard wall-clock kill.
             const PERIOD_US: u128 = 100_000;
-            let quota = (u128::from(budget.max_cpu_time_ms) * PERIOD_US
-                / u128::from(budget.max_wall_time_ms))
-                .clamp(1, PERIOD_US * u128::from(budget.max_processes));
+            let requested_quota = u128::from(budget.max_cpu_time_ms) * PERIOD_US
+                / u128::from(budget.max_wall_time_ms);
+            if requested_quota == 0 {
+                return Err(RuntimeError::InvalidContract(
+                    "CPU budget is below cgroup-v2 quota granularity for the requested wall-time limit".into(),
+                ));
+            }
+            let quota = requested_quota.min(PERIOD_US * u128::from(budget.max_processes));
             write_control(&path, "cpu.max", &format!("{quota} {PERIOD_US}"))?;
             if !path.join("cgroup.procs").is_file() || !path.join("cgroup.kill").is_file() {
                 return Err(RuntimeError::Integrity(
@@ -184,5 +189,8 @@ mod tests {
             / u128::from(budget.max_wall_time_ms))
             .clamp(1, PERIOD * u128::from(budget.max_processes));
         assert_eq!(quota, 20_000);
+
+        let below_granularity = 1_u128 * PERIOD / 1_000_000;
+        assert_eq!(below_granularity, 0);
     }
 }
