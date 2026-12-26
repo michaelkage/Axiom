@@ -15,6 +15,10 @@ use crate::{
     RuntimeError, RuntimeResult,
 };
 
+pub(crate) mod workload_sealed {
+    pub trait Sealed {}
+}
+
 pub struct SandboxOutput {
     pub reader: Box<dyn Read + Send>,
     pub snapshot_id: String,
@@ -25,7 +29,7 @@ pub struct SandboxOutput {
 /// Implementations must honor context cancellation and must not execute the
 /// workload outside the SandboxHandle's enforced isolation boundary.
 #[async_trait]
-pub trait SandboxWorkload: Send + Sync + 'static {
+pub trait SandboxWorkload: workload_sealed::Sealed + Send + Sync + 'static {
     async fn run(
         &self,
         request: &ExecutionRequest,
@@ -208,6 +212,8 @@ mod tests {
         destroyed: Arc<AtomicUsize>,
     }
 
+    impl crate::sandbox::sealed::Sealed for TestAdapter {}
+
     impl SandboxAdapter for TestAdapter {
         fn create(&self, request: &SandboxRequest) -> RuntimeResult<SandboxHandle> {
             Ok(SandboxHandle {
@@ -244,6 +250,8 @@ mod tests {
 
     struct TestWorkload;
 
+    impl workload_sealed::Sealed for TestWorkload {}
+
     #[async_trait]
     impl SandboxWorkload for TestWorkload {
         async fn run(
@@ -264,6 +272,8 @@ mod tests {
     }
 
     struct WaitingWorkload;
+
+    impl workload_sealed::Sealed for WaitingWorkload {}
 
     #[async_trait]
     impl SandboxWorkload for WaitingWorkload {

@@ -336,6 +336,8 @@ mod tests {
 
     struct UnusedBackend;
 
+    impl crate::execution::backend_sealed::Sealed for UnusedBackend {}
+
     #[async_trait]
     impl ExecutionBackend for UnusedBackend {
         async fn execute(
@@ -384,6 +386,8 @@ mod tests {
     struct PersistingBackend {
         artifacts: Arc<FileArtifactStore>,
     }
+
+    impl crate::execution::backend_sealed::Sealed for PersistingBackend {}
 
     #[async_trait]
     impl ExecutionBackend for PersistingBackend {

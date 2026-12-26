@@ -168,11 +168,6 @@ impl ExecutionContext {
     }
 }
 
-/// Implementations must enforce OS-level filesystem, process, network and
-/// memory restrictions. With submit_durable, the backend must call
-/// ExecutionContext::transition_job_state(Executing, ...) only after the
-/// concrete sandbox is ready. This trait is not itself an OS sandbox.
-#[async_trait]
 /// Only runtime-owned backends may receive leased work. This sealed boundary
 /// prevents an application plugin from registering an executor that ignores
 /// the sandbox and fencing lifecycle.
@@ -180,6 +175,11 @@ pub(crate) mod backend_sealed {
     pub trait Sealed {}
 }
 
+/// Implementations must enforce OS-level filesystem, process, network and
+/// memory restrictions. With submit_durable, the backend must call
+/// ExecutionContext::transition_job_state(Executing, ...) only after the
+/// concrete sandbox is ready. This trait is not itself an OS sandbox.
+#[async_trait]
 pub trait ExecutionBackend: backend_sealed::Sealed + Send + Sync + 'static {
     async fn execute(
         &self,
@@ -559,6 +559,8 @@ mod tests {
     }
 
     struct WaitingBackend;
+
+    impl backend_sealed::Sealed for WaitingBackend {}
 
     #[async_trait]
     impl ExecutionBackend for WaitingBackend {
