@@ -148,6 +148,7 @@ impl ExecutionBackend for SandboxedExecutionBackend {
             immutable_input: attempt_root.join("input"),
             writable_overlay: attempt_root.join("workspace"),
             isolation: request.contract.isolation.clone(),
+            budget: request.contract.budget.clone(),
         };
         let sandbox = self.create_sandbox(
             sandbox_request,
