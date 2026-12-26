@@ -57,6 +57,10 @@ impl LinuxSandboxAdapter {
     pub fn new(config: LinuxSandboxConfig) -> RuntimeResult<Self> {
         fs::create_dir_all(&config.workspace_root)?;
         let root = fs::canonicalize(&config.workspace_root)?;
+        let mut config = config;
+        config.bubblewrap = resolve_executable(&config.bubblewrap)?;
+        config.prlimit = resolve_executable(&config.prlimit)?;
+        config.cgroup_exec = resolve_executable(&config.cgroup_exec)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -86,14 +90,33 @@ impl LinuxSandboxAdapter {
     }
 
     fn executable_available(path: &Path) -> bool {
-        if path.components().count() > 1 || path.is_absolute() {
-            return path.is_file();
-        }
+        resolve_executable(path).is_ok()
+    }
+}
+
+fn resolve_executable(path: &Path) -> RuntimeResult<PathBuf> {
+    let candidate = if path.is_absolute() || path.components().count() > 1 {
+        path.to_path_buf()
+    } else {
         std::env::var_os("PATH")
             .into_iter()
             .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .any(|directory| directory.join(path).is_file())
+            .map(|directory| directory.join(path))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| RuntimeError::Integrity(format!("required executable not found: {}", path.display())))?
+    };
+    let candidate = fs::canonicalize(&candidate)?;
+    if !candidate.is_file() {
+        return Err(RuntimeError::Integrity(format!("executable is not a file: {}", candidate.display())));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&candidate)?.permissions().mode() & 0o111 == 0 {
+            return Err(RuntimeError::Integrity(format!("file is not executable: {}", candidate.display())));
+        }
+    }
+    Ok(candidate)
 }
 
 impl SandboxAdapter for LinuxSandboxAdapter {
@@ -187,15 +210,8 @@ impl SandboxAdapter for LinuxSandboxAdapter {
         {
             return Err(RuntimeError::InvalidContract("unsupported or invalid Linux sandbox resource budget".into()));
         }
-        if !Self::executable_available(&self.config.bubblewrap) {
-            return Err(RuntimeError::Integrity("Bubblewrap (bwrap) is required for Linux isolation".into()));
-        }
-        if !Self::executable_available(&self.config.prlimit) {
-            return Err(RuntimeError::Integrity("prlimit is required for Linux resource enforcement".into()));
-        }
-        if !Self::executable_available(&self.config.cgroup_exec) {
-            return Err(RuntimeError::Integrity("axiom-cgroup-exec helper is required for race-free cgroup entry".into()));
-        }
+        // Executables were resolved to absolute, executable paths at adapter
+        // construction; do not rely on a sandboxed or modified PATH here.
         Ok(())
     }
 
@@ -258,6 +274,12 @@ impl LinuxSandboxWorkload {
         fs::File::create(&host_output)?;
         let cgroup = sandbox.cgroup_path.as_ref()
             .ok_or_else(|| RuntimeError::Integrity("sandbox handle has no cgroup path".into()))?;
+        let executable = resolve_executable(&self.executable)?;
+        if !executable.starts_with("/usr") && !executable.starts_with("/bin") {
+            return Err(RuntimeError::InvalidContract(
+                "workload executable must reside in the read-only /usr or /bin runtime".into(),
+            ));
+        }
         let mut command = Command::new(&self.adapter.config.cgroup_exec);
         command.arg(cgroup).arg("--").arg(&self.adapter.config.prlimit);
         let budget = &request.contract.budget;
@@ -294,7 +316,7 @@ impl LinuxSandboxWorkload {
         command
             .arg("--chdir").arg(&workspace)
             .arg("--")
-            .arg(&self.executable)
+            .arg(&executable)
             .args(&self.arguments)
             .arg("--axiom-output")
             .arg(workspace.join("axiom-output.bin"))
@@ -374,17 +396,6 @@ impl SandboxWorkload for LinuxSandboxWorkload {
         if context.is_cancelled() {
             return Err(ExecutionError::Cancelled);
         }
-        let executable_is_visible = if self.executable.is_absolute() {
-            self.executable.starts_with("/usr") || self.executable.starts_with("/bin")
-        } else {
-            self.executable.components().count() == 1
-        };
-        if !executable_is_visible || !LinuxSandboxAdapter::executable_available(&self.executable) {
-            return Err(ExecutionError::Backend(
-                "workload executable must be available on the host and inside the mounted /usr or /bin runtime".into(),
-            ));
-        }
-
         let output_path = sandbox.workspace.join("axiom-output.bin");
         let _ = fs::remove_file(&output_path);
         let mut command = self.command(request, sandbox)
