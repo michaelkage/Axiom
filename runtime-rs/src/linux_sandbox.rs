@@ -324,6 +324,17 @@ mod tests {
             attempt_id: uuid::Uuid::new_v4().to_string(),
             immutable_input: PathBuf::from("/tmp/input"),
             writable_overlay: PathBuf::from("/tmp/workspace"),
+            budget: ResourceBudget {
+                max_wall_time_ms: 1_000,
+                max_cpu_time_ms: 1_000,
+                max_memory_bytes: 1024,
+                max_storage_bytes: 1024,
+                max_network_bytes: 0,
+                max_tokens: 0,
+                max_processes: 1,
+                max_concurrent_children: 0,
+                max_retries: 0,
+            },
             isolation: IsolationPolicy {
                 filesystem: FilesystemIsolation::Ephemeral,
                 network: NetworkIsolation::Deny,
