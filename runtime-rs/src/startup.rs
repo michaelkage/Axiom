@@ -135,5 +135,3 @@ fn unix_time_ms() -> RuntimeResult<i64> {
         .map_err(|_| RuntimeError::Integrity("system clock timestamp overflow".into()))
 }
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("axiom-runtime Linux startup module must only be compiled on Linux");
