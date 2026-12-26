@@ -265,7 +265,6 @@ impl LinuxSandboxWorkload {
         command
             .arg(format!("--as={}", budget.max_memory_bytes))
             .arg(format!("--cpu={}", cpu_seconds.max(1)))
-            .arg(format!("--nproc={}", budget.max_processes))
             .arg(format!("--fsize={}", budget.max_storage_bytes))
             .arg("--")
             .arg(&self.adapter.config.bubblewrap)
