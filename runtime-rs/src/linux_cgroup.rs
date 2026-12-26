@@ -62,7 +62,12 @@ impl CgroupV2 {
         let configured = (|| -> RuntimeResult<()> {
             write_control(&path, "memory.max", &budget.max_memory_bytes.to_string())?;
             write_control(&path, "memory.swap.max", "0")?;
-            write_control(&path, "pids.max", &budget.max_processes.to_string())?;
+            write_control(&path, "memory.oom.group", "1")?;
+            // Three slots are reserved for the trusted helper, prlimit and
+            // Bubblewrap; the contract limit applies to workload processes.
+            let pids_limit = budget.max_processes.checked_add(3)
+                .ok_or_else(|| RuntimeError::InvalidContract("process budget overflow".into()))?;
+            write_control(&path, "pids.max", &pids_limit.to_string())?;
 
             // Bound aggregate CPU bandwidth so the wall-clock deadline cannot
             // permit more than the declared total CPU budget. The worker
