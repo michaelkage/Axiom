@@ -211,6 +211,7 @@ mod tests {
                 id: "test-sandbox".into(),
                 workspace: request.writable_overlay.clone(),
                 immutable_input: request.immutable_input.clone(),
+                cgroup_path: None,
                 platform_profile: "test-only".into(),
                 enforced_controls: vec!["test-isolation".into()],
             })
