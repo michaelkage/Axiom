@@ -259,8 +259,7 @@ impl LinuxSandboxWorkload {
         let cgroup = sandbox.cgroup_path.as_ref()
             .ok_or_else(|| RuntimeError::Integrity("sandbox handle has no cgroup path".into()))?;
         let mut command = Command::new(&self.adapter.config.cgroup_exec);
-        command.arg(cgroup).arg("--").arg(&self.adapter.config.prlimit)
-            ;
+        command.arg(cgroup).arg("--").arg(&self.adapter.config.prlimit);
         let budget = &request.contract.budget;
         let cpu_seconds = budget.max_cpu_time_ms.saturating_add(999) / 1000;
         command
