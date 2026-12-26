@@ -128,6 +128,8 @@ impl SandboxedExecutionBackend {
 
 }
 
+impl crate::execution::backend_sealed::Sealed for SandboxedExecutionBackend {}
+
 #[async_trait]
 impl ExecutionBackend for SandboxedExecutionBackend {
     async fn execute(

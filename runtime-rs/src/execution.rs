@@ -173,7 +173,14 @@ impl ExecutionContext {
 /// ExecutionContext::transition_job_state(Executing, ...) only after the
 /// concrete sandbox is ready. This trait is not itself an OS sandbox.
 #[async_trait]
-pub trait ExecutionBackend: Send + Sync + 'static {
+/// Only runtime-owned backends may receive leased work. This sealed boundary
+/// prevents an application plugin from registering an executor that ignores
+/// the sandbox and fencing lifecycle.
+pub(crate) mod backend_sealed {
+    pub trait Sealed {}
+}
+
+pub trait ExecutionBackend: backend_sealed::Sealed + Send + Sync + 'static {
     async fn execute(
         &self,
         request: ExecutionRequest,
@@ -486,6 +493,8 @@ mod tests {
     struct EchoBackend;
 
     #[async_trait]
+    impl backend_sealed::Sealed for EchoBackend {}
+
     impl ExecutionBackend for EchoBackend {
         async fn execute(
             &self,
@@ -507,6 +516,8 @@ mod tests {
     }
 
     #[async_trait]
+    impl backend_sealed::Sealed for PersistingBackend {}
+
     impl ExecutionBackend for PersistingBackend {
         async fn execute(
             &self,
@@ -526,6 +537,8 @@ mod tests {
     struct PanicOnceBackend(std::sync::atomic::AtomicBool);
 
     #[async_trait]
+    impl backend_sealed::Sealed for PanicOnceBackend {}
+
     impl ExecutionBackend for PanicOnceBackend {
         async fn execute(
             &self,
