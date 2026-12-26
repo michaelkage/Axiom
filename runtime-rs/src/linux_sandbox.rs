@@ -173,7 +173,7 @@ impl SandboxAdapter for LinuxSandboxAdapter {
     fn enforce_limits(&self, handle: &SandboxHandle, limits: &ResourceBudget) -> RuntimeResult<()> {
         if !handle.workspace.starts_with(&self.root)
             || !handle.immutable_input.starts_with(&self.root)
-            || handle.cgroup_path.as_ref().is_none_or(|path| !path.starts_with(self.cgroups.delegated_root()))
+            || handle.cgroup_path.as_ref().map_or(true, |path| !path.starts_with(self.cgroups.delegated_root()))
             || limits.max_wall_time_ms == 0
             || limits.max_cpu_time_ms == 0
             || limits.max_memory_bytes == 0
