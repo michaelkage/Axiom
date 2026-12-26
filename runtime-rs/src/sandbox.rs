@@ -9,6 +9,7 @@ pub struct SandboxRequest {
     pub immutable_input: PathBuf,
     pub writable_overlay: PathBuf,
     pub isolation: IsolationPolicy,
+    pub budget: crate::contract::ResourceBudget,
 }
 
 #[derive(Clone, Debug)]
@@ -16,6 +17,7 @@ pub struct SandboxHandle {
     pub id: String,
     pub workspace: PathBuf,
     pub immutable_input: PathBuf,
+    pub cgroup_path: Option<PathBuf>,
     pub platform_profile: String,
     pub enforced_controls: Vec<String>,
 }
