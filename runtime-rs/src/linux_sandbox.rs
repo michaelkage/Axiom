@@ -89,9 +89,6 @@ impl LinuxSandboxAdapter {
         Ok(())
     }
 
-    fn executable_available(path: &Path) -> bool {
-        resolve_executable(path).is_ok()
-    }
 }
 
 fn resolve_executable(path: &Path) -> RuntimeResult<PathBuf> {
