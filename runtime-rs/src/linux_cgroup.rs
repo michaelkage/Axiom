@@ -36,6 +36,8 @@ impl CgroupV2 {
         Ok(Self { delegated_root: root })
     }
 
+    pub fn delegated_root(&self) -> &Path { &self.delegated_root }
+
     pub fn create(&self, attempt_id: &str, budget: &ResourceBudget) -> RuntimeResult<CgroupLease> {
         let id = uuid::Uuid::parse_str(attempt_id)
             .map_err(|_| RuntimeError::InvalidContract("invalid cgroup attempt UUID".into()))?;
