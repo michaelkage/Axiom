@@ -21,6 +21,8 @@ pub mod sandbox;
 pub mod sandbox_backend;
 pub mod scheduler;
 pub mod state;
+#[cfg(target_os = "linux")]
+pub mod startup;
 pub mod store;
 pub mod verifier;
 
