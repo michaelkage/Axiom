@@ -82,6 +82,22 @@ pub struct JobContract {
     pub labels: BTreeMap<String, String>,
 }
 
+/// A minimal synchronous writer that streams serialized bytes directly into a
+/// digest state. This avoids materializing a second contract-sized Vec.
+struct Sha256Writer(sha2::Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl JobContract {
     pub fn validate(&self) -> RuntimeResult<()> {
         if self.schema_version != 1 { return Err(RuntimeError::InvalidContract("unsupported schema version".into())); }
@@ -122,8 +138,65 @@ impl JobContract {
         Ok(serde_json::to_vec(self)?)
     }
 
+    /// Hash the canonical JSON stream without allocating an intermediate buffer.
+    /// The output is byte-for-byte identical to hashing canonical_bytes().
     pub fn digest(&self) -> RuntimeResult<String> {
         use sha2::{Digest, Sha256};
-        Ok(hex::encode(Sha256::digest(self.canonical_bytes()?)))
+        self.validate()?;
+        let mut writer = Sha256Writer(Sha256::new());
+        serde_json::to_writer(&mut writer, self)?;
+        Ok(hex::encode(writer.0.finalize()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn streaming_digest_matches_canonical_serialization() {
+        let contract = JobContract {
+            schema_version: 1,
+            job_id: Uuid::nil(),
+            idempotency_key: "benchmark-key".into(),
+            tenant_id: "local".into(),
+            created_at_ms: 10,
+            expires_at_ms: None,
+            description: "deterministic contract".into(),
+            desired_outcome: serde_json::json!({"files": ["src/lib.rs"]}),
+            plugin_id: "opencode".into(),
+            plugin_version: "1".into(),
+            trigger: Trigger::Immediate,
+            budget: ResourceBudget {
+                max_wall_time_ms: 30_000,
+                max_cpu_time_ms: 20_000,
+                max_memory_bytes: 512 * 1024 * 1024,
+                max_storage_bytes: 1024 * 1024 * 1024,
+                max_network_bytes: 0,
+                max_tokens: 4096,
+                max_processes: 8,
+                max_concurrent_children: 2,
+                max_retries: 1,
+            },
+            isolation: IsolationPolicy {
+                filesystem: FilesystemIsolation::GitWorktree,
+                network: NetworkIsolation::Deny,
+                allow_production_writes: false,
+            },
+            max_attempts: 2,
+            criteria: vec![AcceptanceCriterion {
+                id: "tests".into(),
+                kind: CriterionKind::UnitTest,
+                configuration: serde_json::json!({"command": "cargo test"}),
+                required: true,
+            }],
+            commit_mode: CommitMode::HumanApproval,
+            target: "local".into(),
+            labels: BTreeMap::from([("tier".into(), "interactive".into())]),
+        };
+
+        let expected = hex::encode(Sha256::digest(contract.canonical_bytes().unwrap()));
+        assert_eq!(contract.digest().unwrap(), expected);
     }
 }

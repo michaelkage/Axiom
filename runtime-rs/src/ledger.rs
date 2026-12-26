@@ -40,6 +40,48 @@ pub fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Hash a hex-encoded payload in bounded stack storage. Verification only needs
+/// the digest, so decoding the complete payload into a heap allocation is wasteful.
+fn digest_hex_payload(encoded: &str) -> RuntimeResult<String> {
+    let input = encoded.as_bytes();
+    if input.len() % 2 != 0 {
+        return Err(RuntimeError::Integrity("invalid event payload encoding".into()));
+    }
+
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut decoded = [0_u8; 1024];
+    let mut filled = 0;
+
+    for pair in input.chunks_exact(2) {
+        let high = nibble(pair[0])
+            .ok_or_else(|| RuntimeError::Integrity("invalid event payload encoding".into()))?;
+        let low = nibble(pair[1])
+            .ok_or_else(|| RuntimeError::Integrity("invalid event payload encoding".into()))?;
+        decoded[filled] = (high << 4) | low;
+        filled += 1;
+
+        if filled == decoded.len() {
+            hasher.update(decoded);
+            filled = 0;
+        }
+    }
+
+    if filled != 0 {
+        hasher.update(&decoded[..filled]);
+    }
+
+    Ok(hex::encode(hasher.finalize()))
+}
+
 pub fn sign_event(
     key: &[u8],
     event_id: &str,
@@ -73,9 +115,7 @@ pub fn sign_event(
 
 pub fn verify_event(key: &[u8], event: &LedgerEvent) -> RuntimeResult<()> {
     if key.len() < 32 { return Err(RuntimeError::Crypto); }
-    let payload = hex::decode(&event.payload_hex)
-        .map_err(|_| RuntimeError::Integrity("invalid event payload encoding".into()))?;
-    if digest(&payload) != event.payload_digest {
+    if digest_hex_payload(&event.payload_hex)? != event.payload_digest {
         return Err(RuntimeError::Integrity("event payload digest mismatch".into()));
     }
     let body = EventBody {
@@ -114,6 +154,16 @@ mod tests {
         verify_event(&key, &event).unwrap();
         event.payload_hex = hex::encode(br#"{\"to\":\"COMMITTED\"}"#);
         assert!(verify_event(&key, &event).is_err());
+    }
+
+
+    #[test]
+    fn streaming_payload_digest_handles_large_payloads_and_rejects_invalid_hex() {
+        let payload = vec![0xa5; 8193];
+        let encoded = hex::encode(&payload);
+        assert_eq!(digest_hex_payload(&encoded).unwrap(), digest(&payload));
+        assert!(digest_hex_payload("abc").is_err());
+        assert!(digest_hex_payload("0g").is_err());
     }
 
     #[test]

@@ -1,0 +1,420 @@
+//! Platform sandbox orchestration for durable worker executions.
+//!
+//! This module composes the platform-specific SandboxAdapter, a workload
+//! launcher, and the lease-bound artifact API. It does not pretend that the
+//! adapter contract itself is an OS sandbox: deployments must supply a
+//! platform implementation that actually enforces the requested controls.
+
+use std::{io::Read, path::PathBuf, sync::Arc};
+
+use async_trait::async_trait;
+use crate::{
+    artifact_store::FileArtifactStore,
+    execution::{ExecutionBackend, ExecutionContext, ExecutionError, ExecutionOutput, ExecutionRequest},
+    sandbox::{SandboxAdapter, SandboxHandle, SandboxRequest},
+    RuntimeError, RuntimeResult,
+};
+
+pub(crate) mod workload_sealed {
+    pub trait Sealed {}
+}
+
+pub struct SandboxOutput {
+    pub reader: Box<dyn Read + Send>,
+    pub snapshot_id: String,
+    pub media_type: String,
+}
+
+/// Runs the actual workload inside the supplied platform sandbox.
+/// Implementations must honor context cancellation and must not execute the
+/// workload outside the SandboxHandle's enforced isolation boundary.
+#[async_trait]
+pub trait SandboxWorkload: workload_sealed::Sealed + Send + Sync + 'static {
+    async fn run(
+        &self,
+        request: &ExecutionRequest,
+        sandbox: &SandboxHandle,
+        context: &ExecutionContext,
+    ) -> Result<SandboxOutput, ExecutionError>;
+}
+
+struct SandboxCleanupGuard {
+    adapter: Arc<dyn SandboxAdapter>,
+    handle: Option<SandboxHandle>,
+}
+
+impl SandboxCleanupGuard {
+    fn new(adapter: Arc<dyn SandboxAdapter>, handle: SandboxHandle) -> Self {
+        Self { adapter, handle: Some(handle) }
+    }
+
+    async fn cleanup(&mut self) -> RuntimeResult<()> {
+        let Some(handle) = self.handle.as_ref().cloned() else { return Ok(()); };
+        let adapter = Arc::clone(&self.adapter);
+        tokio::task::spawn_blocking(move || cleanup_platform_sandbox(adapter, handle))
+            .await
+            .map_err(|error| RuntimeError::Integrity(format!("sandbox cleanup task failed: {error}")))??;
+        self.handle = None;
+        Ok(())
+    }
+}
+
+impl Drop for SandboxCleanupGuard {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else { return; };
+        let adapter = Arc::clone(&self.adapter);
+        let cleanup = move || {
+            let _ = cleanup_platform_sandbox(adapter, handle);
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let _ = runtime.spawn_blocking(cleanup);
+        } else {
+            std::thread::spawn(cleanup);
+        }
+    }
+}
+
+fn cleanup_platform_sandbox(
+    adapter: Arc<dyn SandboxAdapter>,
+    handle: SandboxHandle,
+) -> RuntimeResult<()> {
+    let terminate = adapter.terminate(&handle);
+    let destroy = adapter.destroy(&handle);
+    match (terminate, destroy) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(first), Ok(())) | (Ok(()), Err(first)) => Err(first),
+        (Err(first), Err(second)) => Err(RuntimeError::Integrity(format!(
+            "sandbox termination failed: {first}; destruction also failed: {second}",
+        ))),
+    }
+}
+
+pub struct SandboxedExecutionBackend {
+    adapter: Arc<dyn SandboxAdapter>,
+    workload: Arc<dyn SandboxWorkload>,
+    artifacts: Arc<FileArtifactStore>,
+    workspace_root: PathBuf,
+}
+
+impl SandboxedExecutionBackend {
+    pub fn new(
+        adapter: Arc<dyn SandboxAdapter>,
+        workload: Arc<dyn SandboxWorkload>,
+        artifacts: Arc<FileArtifactStore>,
+        workspace_root: impl Into<PathBuf>,
+    ) -> Self {
+        Self { adapter, workload, artifacts, workspace_root: workspace_root.into() }
+    }
+
+    async fn create_sandbox(
+        &self,
+        request: SandboxRequest,
+        limits: crate::contract::ResourceBudget,
+    ) -> RuntimeResult<SandboxHandle> {
+        let adapter = Arc::clone(&self.adapter);
+        tokio::task::spawn_blocking(move || {
+            let handle = adapter.create(&request)?;
+            if let Err(error) = adapter.enforce_limits(&handle, &limits) {
+                let _ = adapter.terminate(&handle);
+                let _ = adapter.destroy(&handle);
+                return Err(error);
+            }
+            if handle.id.is_empty() || handle.workspace.as_os_str().is_empty() {
+                let _ = adapter.terminate(&handle);
+                let _ = adapter.destroy(&handle);
+                return Err(RuntimeError::Integrity("sandbox adapter returned an invalid handle".into()));
+            }
+            Ok(handle)
+        }).await.map_err(|error| {
+            RuntimeError::Integrity(format!("sandbox creation task failed: {error}"))
+        })?
+    }
+
+}
+
+impl crate::execution::backend_sealed::Sealed for SandboxedExecutionBackend {}
+
+#[async_trait]
+impl ExecutionBackend for SandboxedExecutionBackend {
+    async fn execute(
+        &self,
+        request: ExecutionRequest,
+        context: ExecutionContext,
+    ) -> Result<ExecutionOutput, ExecutionError> {
+        if context.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+
+        let attempt = request.attempt_id;
+        let job = request.contract.job_id;
+        let attempt_root = self.workspace_root.join(job.to_string()).join(attempt.to_string());
+        let sandbox_request = SandboxRequest {
+            job_id: job.to_string(),
+            attempt_id: attempt.to_string(),
+            immutable_input: attempt_root.join("input"),
+            writable_overlay: attempt_root.join("workspace"),
+            isolation: request.contract.isolation.clone(),
+            budget: request.contract.budget.clone(),
+        };
+        let sandbox = self.create_sandbox(
+            sandbox_request,
+            request.contract.budget.clone(),
+        ).await.map_err(|error| ExecutionError::Backend(error.to_string()))?;
+
+        let mut cleanup_guard = SandboxCleanupGuard::new(Arc::clone(&self.adapter), sandbox.clone());
+        let result = async {
+            if context.is_cancelled() {
+                return Err(ExecutionError::Cancelled);
+            }
+            context.transition_job_state(
+                crate::state::JobState::Executing,
+                "sandbox-backend",
+            ).await?;
+            let output = self.workload.run(&request, &sandbox, &context).await?;
+            context.persist_artifact(
+                Arc::clone(&self.artifacts),
+                output.reader,
+                output.snapshot_id,
+                output.media_type,
+            ).await
+        }.await;
+
+        let cleanup = cleanup_guard.cleanup().await;
+        match (result, cleanup) {
+            (Ok(output), Ok(())) => Ok(output),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(ExecutionError::Backend(format!(
+                "sandbox cleanup failed after workload completion: {error}"
+            ))),
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        contract::{
+            AcceptanceCriterion, CommitMode, CriterionKind, FilesystemIsolation,
+            IsolationPolicy, JobContract, NetworkIsolation, ResourceBudget, Trigger,
+        },
+        durability::LeaseSupervisor,
+        sandbox::SandboxHandle,
+        state::JobState,
+        store::JobStore,
+    };
+    use std::{collections::BTreeMap, io::Cursor, sync::atomic::{AtomicUsize, Ordering}, time::SystemTime};
+    use uuid::Uuid;
+
+    struct TestAdapter {
+        terminated: Arc<AtomicUsize>,
+        destroyed: Arc<AtomicUsize>,
+    }
+
+    impl crate::sandbox::sealed::Sealed for TestAdapter {}
+
+    impl SandboxAdapter for TestAdapter {
+        fn create(&self, request: &SandboxRequest) -> RuntimeResult<SandboxHandle> {
+            Ok(SandboxHandle {
+                id: "test-sandbox".into(),
+                workspace: request.writable_overlay.clone(),
+                immutable_input: request.immutable_input.clone(),
+                cgroup_path: None,
+                platform_profile: "test-only".into(),
+                enforced_controls: vec!["test-isolation".into()],
+            })
+        }
+
+        fn enforce_limits(
+            &self,
+            _handle: &SandboxHandle,
+            limits: &ResourceBudget,
+        ) -> RuntimeResult<()> {
+            if limits.max_memory_bytes == 0 || limits.max_wall_time_ms == 0 {
+                return Err(RuntimeError::InvalidContract("test limits must be non-zero".into()));
+            }
+            Ok(())
+        }
+
+        fn terminate(&self, _handle: &SandboxHandle) -> RuntimeResult<()> {
+            self.terminated.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn destroy(&self, _handle: &SandboxHandle) -> RuntimeResult<()> {
+            self.destroyed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestWorkload;
+
+    impl workload_sealed::Sealed for TestWorkload {}
+
+    #[async_trait]
+    impl SandboxWorkload for TestWorkload {
+        async fn run(
+            &self,
+            _request: &ExecutionRequest,
+            _sandbox: &SandboxHandle,
+            context: &ExecutionContext,
+        ) -> Result<SandboxOutput, ExecutionError> {
+            if context.is_cancelled() {
+                return Err(ExecutionError::Cancelled);
+            }
+            Ok(SandboxOutput {
+                reader: Box::new(Cursor::new(b"sandboxed result".to_vec())),
+                snapshot_id: "sandbox-output".into(),
+                media_type: "text/plain".into(),
+            })
+        }
+    }
+
+    struct WaitingWorkload;
+
+    impl workload_sealed::Sealed for WaitingWorkload {}
+
+    #[async_trait]
+    impl SandboxWorkload for WaitingWorkload {
+        async fn run(
+            &self,
+            _request: &ExecutionRequest,
+            _sandbox: &SandboxHandle,
+            context: &ExecutionContext,
+        ) -> Result<SandboxOutput, ExecutionError> {
+            context.cancelled().await;
+            Err(ExecutionError::Cancelled)
+        }
+    }
+
+    fn test_contract(now: i64) -> JobContract {
+        JobContract {
+            schema_version: 1,
+            job_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            tenant_id: "sandbox-test".into(),
+            created_at_ms: now,
+            expires_at_ms: None,
+            description: "sandbox backend integration".into(),
+            desired_outcome: serde_json::json!({"artifact": true}),
+            plugin_id: "test.plugin".into(),
+            plugin_version: "1".into(),
+            trigger: Trigger::Immediate,
+            budget: ResourceBudget {
+                max_wall_time_ms: 30_000,
+                max_cpu_time_ms: 30_000,
+                max_memory_bytes: 1024 * 1024,
+                max_storage_bytes: 1024 * 1024,
+                max_network_bytes: 0,
+                max_tokens: 0,
+                max_processes: 1,
+                max_concurrent_children: 0,
+                max_retries: 0,
+            },
+            isolation: IsolationPolicy {
+                filesystem: FilesystemIsolation::Ephemeral,
+                network: NetworkIsolation::Deny,
+                allow_production_writes: false,
+            },
+            max_attempts: 1,
+            criteria: vec![AcceptanceCriterion {
+                id: "artifact".into(),
+                kind: CriterionKind::ArtifactIntegrity,
+                configuration: serde_json::json!({}),
+                required: true,
+            }],
+            commit_mode: CommitMode::Never,
+            target: "test".into(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    fn unix_ms() -> i64 {
+        SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+    }
+
+    #[tokio::test]
+    async fn timed_out_execution_still_terminates_and_destroys_sandbox() {
+        let now = unix_ms();
+        let mut contract = test_contract(now);
+        contract.budget.max_wall_time_ms = 20;
+        let store = Arc::new(JobStore::open_in_memory(vec![0x42; 32]).unwrap());
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "sandbox-timeout", now + 4, 60_000).unwrap().unwrap();
+        store.transition_for_lease(&lease, snapshot.sequence, JobState::SandboxCreating, now + 5, "test").unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = Arc::new(FileArtifactStore::open(directory.path().join("artifacts")).unwrap());
+        let terminated = Arc::new(AtomicUsize::new(0));
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(SandboxedExecutionBackend::new(
+            Arc::new(TestAdapter {
+                terminated: Arc::clone(&terminated),
+                destroyed: Arc::clone(&destroyed),
+            }),
+            Arc::new(WaitingWorkload),
+            artifacts,
+            directory.path().join("workspaces"),
+        ));
+        let pool = crate::execution::WorkerPool::start(backend, 1, 1).unwrap();
+        let handle = pool.submit_durable(
+            contract,
+            lease,
+            store,
+            tokio_util::sync::CancellationToken::new(),
+        ).await.unwrap();
+
+        assert_eq!(handle.result().await.unwrap_err(), ExecutionError::TimedOut);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while terminated.load(Ordering::SeqCst) == 0 || destroyed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(terminated.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn durable_runner_composes_sandbox_workload_and_artifact_storage() {
+        let now = unix_ms();
+        let contract = test_contract(now);
+        let store = Arc::new(JobStore::open_in_memory(vec![0x41; 32]).unwrap());
+        let mut snapshot = store.submit(&contract).unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Validating, now + 1, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Queued, now + 2, "test").unwrap();
+        snapshot = store.transition(contract.job_id, snapshot.sequence, JobState::Admitted, now + 3, "test").unwrap();
+        let lease = store.acquire_lease(contract.job_id, "sandbox-test", now + 4, 60_000).unwrap().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let artifacts = Arc::new(FileArtifactStore::open(directory.path().join("artifacts")).unwrap());
+        let terminated = Arc::new(AtomicUsize::new(0));
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(SandboxedExecutionBackend::new(
+            Arc::new(TestAdapter {
+                terminated: Arc::clone(&terminated),
+                destroyed: Arc::clone(&destroyed),
+            }),
+            Arc::new(TestWorkload),
+            artifacts,
+            directory.path().join("workspaces"),
+        ));
+        let pool = crate::execution::WorkerPool::start(backend, 1, 1).unwrap();
+
+        let output = LeaseSupervisor::run_leased(
+            &pool, Arc::clone(&store), lease.clone(), 1_000, contract,
+        ).await.unwrap().unwrap();
+
+        assert_eq!(output.size_bytes, b"sandboxed result".len() as u64);
+        assert_eq!(output.artifact_id, "sandbox-output");
+        assert_eq!(terminated.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get(lease.job_id).unwrap().unwrap().state, JobState::OutputSealed);
+        store.verify_ledger(lease.job_id).unwrap();
+        pool.shutdown().await;
+    }
+}

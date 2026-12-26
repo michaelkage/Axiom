@@ -14,12 +14,16 @@ pub enum RuntimeError {
     JobNotFound,
     #[error("lease is missing, expired, or fenced by a newer worker")]
     LeaseLost,
+    #[error("operation was cancelled")]
+    Cancelled,
     #[error("verification proof is invalid or does not match the sealed output")]
     InvalidProof,
     #[error("integrity check failed: {0}")]
     Integrity(String),
     #[error("storage error: {0}")]
     Storage(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("cryptographic operation failed")]

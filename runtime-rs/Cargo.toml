@@ -7,6 +7,7 @@ license = "MIT"
 description = "Deterministic, durable execution kernel for Axiom"
 
 [dependencies]
+async-trait = "0.1"
 hex = "0.4"
 hmac = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -14,10 +15,23 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+criterion = "0.5"
 tempfile = "3"
+
+[[bench]]
+name = "runtime_hot_paths"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
 
 [lints.rust]
 unsafe_code = "forbid"
