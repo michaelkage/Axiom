@@ -25,11 +25,14 @@ impl CgroupV2 {
                 "configured cgroup root is not a cgroup-v2 delegated subtree".into(),
             ));
         }
+        let available = fs::read_to_string(root.join("cgroup.controllers"))?;
+        let enabled = fs::read_to_string(root.join("cgroup.subtree_control"))?;
         for controller in ["memory", "cpu", "pids"] {
-            let available = fs::read_to_string(root.join("cgroup.controllers"))?;
-            if !available.split_whitespace().any(|item| item == controller) {
+            if !available.split_whitespace().any(|item| item == controller)
+                || !enabled.split_whitespace().any(|item| item == controller)
+            {
                 return Err(RuntimeError::Integrity(format!(
-                    "required cgroup-v2 controller is unavailable: {controller}"
+                    "required cgroup-v2 controller is unavailable or not enabled for delegation: {controller}"
                 )));
             }
         }
@@ -92,6 +95,15 @@ pub struct CgroupLease {
 }
 
 impl CgroupLease {
+    pub fn from_path(root: PathBuf, path: PathBuf) -> RuntimeResult<Self> {
+        let root = fs::canonicalize(root)?;
+        let path = fs::canonicalize(path)?;
+        if !path.starts_with(&root) || path == root || !path.join("cgroup.procs").is_file() {
+            return Err(RuntimeError::Integrity("cgroup path is outside its delegated root".into()));
+        }
+        Ok(Self { path, root })
+    }
+
     pub fn path(&self) -> &Path { &self.path }
 
     /// The trusted axiom-cgroup-exec helper calls this for its own PID before
