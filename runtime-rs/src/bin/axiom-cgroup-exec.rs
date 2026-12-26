@@ -1,6 +1,7 @@
 //! Trusted pre-exec cgroup gate. Moves this process into the delegated
 //! cgroup before replacing it with the requested executable.
 
+#[cfg(target_os = "linux")]
 use std::{
     env,
     ffi::OsString,
@@ -10,6 +11,7 @@ use std::{
     process::Command,
 };
 
+#[cfg(target_os = "linux")]
 fn main() {
     if let Err(error) = run() {
         eprintln!("axiom-cgroup-exec: {error}");
@@ -17,6 +19,13 @@ fn main() {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("axiom-cgroup-exec is supported only on Linux");
+    std::process::exit(125);
+}
+
+#[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let cgroup = PathBuf::from(args.next().ok_or("missing cgroup path")?);
