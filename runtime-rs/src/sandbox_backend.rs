@@ -91,10 +91,19 @@ fn cleanup_platform_sandbox(
 
 /// Materialize a bounded, immutable contract document in the attempt input
 /// directory. The Linux launcher exposes this directory read-only at /input.
-fn stage_contract(attempt_root: &std::path::Path, contract: &crate::contract::JobContract)
-    -> RuntimeResult<()> {
+fn stage_contract(
+    workspace_root: &std::path::Path,
+    attempt_root: &std::path::Path,
+    contract: &crate::contract::JobContract,
+) -> RuntimeResult<()> {
     fs::create_dir_all(attempt_root)?;
+    let canonical_workspace = fs::canonicalize(workspace_root)?;
     let canonical_root = fs::canonicalize(attempt_root)?;
+    if !canonical_root.starts_with(&canonical_workspace) || canonical_root == canonical_workspace {
+        return Err(RuntimeError::Integrity(
+            "attempt input directory resolves outside the configured workspace root".into(),
+        ));
+    }
     let input = canonical_root.join("input");
     fs::create_dir(&input)?;
     let input_meta = fs::symlink_metadata(&input)?;
@@ -207,7 +216,10 @@ impl ExecutionBackend for SandboxedExecutionBackend {
         // The trusted workload receives the exact admitted contract as
         // immutable input. Never rely on process arguments or environment
         // variables to carry untrusted job content.
-        stage_contract(&attempt_root, &request.contract)?;
+        if let Err(error) = stage_contract(&self.workspace_root, &attempt_root, &request.contract) {
+            let _ = remove_attempt_tree(&self.workspace_root, &attempt_root);
+            return Err(ExecutionError::Backend(error.to_string()));
+        }
 
         let sandbox = match self.create_sandbox(
             sandbox_request,
