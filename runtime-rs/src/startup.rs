@@ -59,7 +59,20 @@ impl LinuxExecutionRuntime {
         if config.lease_ttl_ms < 3 {
             return Err(RuntimeError::InvalidContract("lease TTL must be at least 3ms".into()));
         }
-        let mut sandbox_config = LinuxSandboxConfig::new(&config.workspace_root);
+        // Resolve once so the backend and adapter derive identical, absolute
+        // per-attempt paths even when the administrator configured a relative
+        // workspace root.
+        std::fs::create_dir_all(&config.workspace_root)?;
+        let workspace_root = std::fs::canonicalize(&config.workspace_root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &workspace_root,
+                std::fs::Permissions::from_mode(0o700),
+            )?;
+        }
+        let mut sandbox_config = LinuxSandboxConfig::new(&workspace_root);
         sandbox_config.cgroup_root = config.cgroup_root;
         sandbox_config.cgroup_exec = config.cgroup_exec;
         sandbox_config.bubblewrap = config.bubblewrap;
@@ -74,7 +87,7 @@ impl LinuxExecutionRuntime {
             adapter,
             workload,
             artifacts,
-            &config.workspace_root,
+            &workspace_root,
         ));
         let (pool, recovered) = LeaseSupervisor::recover_and_start_pool(
             Arc::clone(&store),

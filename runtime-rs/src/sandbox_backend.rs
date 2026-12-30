@@ -5,7 +5,7 @@
 //! adapter contract itself is an OS sandbox: deployments must supply a
 //! platform implementation that actually enforces the requested controls.
 
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{fs, io::Read, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use crate::{
@@ -89,6 +89,54 @@ fn cleanup_platform_sandbox(
     }
 }
 
+/// Materialize a bounded, immutable contract document in the attempt input
+/// directory. The Linux launcher exposes this directory read-only at /input.
+fn stage_contract(attempt_root: &std::path::Path, contract: &crate::contract::JobContract)
+    -> RuntimeResult<()> {
+    fs::create_dir_all(attempt_root)?;
+    let canonical_root = fs::canonicalize(attempt_root)?;
+    let input = canonical_root.join("input");
+    fs::create_dir(&input)?;
+    let input_meta = fs::symlink_metadata(&input)?;
+    if input_meta.file_type().is_symlink() || !input_meta.is_dir() {
+        return Err(RuntimeError::Integrity("attempt input is not a real directory".into()));
+    }
+
+    let serialized = serde_json::to_vec(contract)?;
+    const MAX_CONTRACT_INPUT_BYTES: usize = 1024 * 1024;
+    if serialized.len() > MAX_CONTRACT_INPUT_BYTES {
+        return Err(RuntimeError::InvalidContract(
+            "serialized job contract exceeds the 1 MiB sandbox input limit".into(),
+        ));
+    }
+    let path = input.join("contract.json");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options.open(&path)?;
+    use std::io::Write;
+    file.write_all(&serialized)?;
+    file.sync_all()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o500))?;
+    }
+    Ok(())
+}
+
+/// Remove only an attempt directory proven to be beneath the configured root.
+fn remove_attempt_tree(root: &std::path::Path, attempt_root: &std::path::Path) -> RuntimeResult<()> {
+    let canonical_root = fs::canonicalize(root)?;
+    let canonical_attempt = fs::canonicalize(attempt_root)?;
+    if !canonical_attempt.starts_with(&canonical_root) || canonical_attempt == canonical_root {
+        return Err(RuntimeError::Integrity("refusing to remove an attempt outside the workspace root".into()));
+    }
+    fs::remove_dir_all(canonical_attempt)?;
+    Ok(())
+}
+
 pub struct SandboxedExecutionBackend {
     adapter: Arc<dyn SandboxAdapter>,
     workload: Arc<dyn SandboxWorkload>,
@@ -156,10 +204,21 @@ impl ExecutionBackend for SandboxedExecutionBackend {
             isolation: request.contract.isolation.clone(),
             budget: request.contract.budget.clone(),
         };
-        let sandbox = self.create_sandbox(
+        // The trusted workload receives the exact admitted contract as
+        // immutable input. Never rely on process arguments or environment
+        // variables to carry untrusted job content.
+        stage_contract(&attempt_root, &request.contract)?;
+
+        let sandbox = match self.create_sandbox(
             sandbox_request,
             request.contract.budget.clone(),
-        ).await.map_err(|error| ExecutionError::Backend(error.to_string()))?;
+        ).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = remove_attempt_tree(&self.workspace_root, &attempt_root);
+                return Err(ExecutionError::Backend(error.to_string()));
+            }
+        };
 
         let mut cleanup_guard = SandboxCleanupGuard::new(Arc::clone(&self.adapter), sandbox.clone());
         let result = async {
