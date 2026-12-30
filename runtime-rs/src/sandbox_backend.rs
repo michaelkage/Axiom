@@ -401,6 +401,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn staged_contract_is_exact_and_read_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspaces");
+        let attempt = workspace.join(Uuid::new_v4().to_string()).join(Uuid::new_v4().to_string());
+        let contract = test_contract(1);
+
+        stage_contract(&workspace, &attempt, &contract).unwrap();
+
+        let bytes = std::fs::read(attempt.join("input/contract.json")).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&contract).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(attempt.join("input/contract.json"))
+                .unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contract_staging_rejects_attempt_directory_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspaces");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let job = Uuid::new_v4();
+        symlink(&outside, workspace.join(job.to_string())).unwrap();
+        let attempt = workspace.join(job.to_string()).join(Uuid::new_v4().to_string());
+
+        assert!(stage_contract(&workspace, &attempt, &test_contract(1)).is_err());
+        assert!(!outside.join(attempt.file_name().unwrap()).join("input").exists());
+    }
+
     fn unix_ms() -> i64 {
         SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
     }
