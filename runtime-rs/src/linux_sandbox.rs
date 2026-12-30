@@ -116,6 +116,30 @@ fn resolve_executable(path: &Path) -> RuntimeResult<PathBuf> {
     Ok(candidate)
 }
 
+/// Create or validate a single directory component without following a
+/// pre-existing symlink. The final canonical path must remain below root.
+fn ensure_private_child_dir(root: &Path, path: &Path) -> RuntimeResult<PathBuf> {
+    if path.parent() != Some(root) {
+        return Err(RuntimeError::Integrity("sandbox directory is not a direct child of its root".into()));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(RuntimeError::Integrity(format!(
+                    "sandbox path is not a real directory: {}", path.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(path)?,
+        Err(error) => return Err(error.into()),
+    }
+    let canonical = fs::canonicalize(path)?;
+    if !canonical.starts_with(root) || canonical == root {
+        return Err(RuntimeError::Integrity("sandbox directory escaped its configured root".into()));
+    }
+    Ok(canonical)
+}
+
 impl crate::sandbox::sealed::Sealed for LinuxSandboxAdapter {}
 
 impl SandboxAdapter for LinuxSandboxAdapter {
@@ -125,40 +149,21 @@ impl SandboxAdapter for LinuxSandboxAdapter {
             .map_err(|_| RuntimeError::InvalidContract("invalid sandbox job UUID".into()))?;
         let attempt = uuid::Uuid::parse_str(&request.attempt_id)
             .map_err(|_| RuntimeError::InvalidContract("invalid sandbox attempt UUID".into()))?;
-        let job_root = self.root.join(job.to_string());
-        fs::create_dir_all(&job_root)?;
-        let job_root = fs::canonicalize(job_root)?;
-        if !job_root.starts_with(&self.root) || job_root == self.root {
-            return Err(RuntimeError::Integrity("sandbox job directory escaped its configured root".into()));
-        }
-        let attempt_root = job_root.join(attempt.to_string());
-        fs::create_dir_all(&attempt_root)?;
-        let attempt_root = fs::canonicalize(attempt_root)?;
-        if !attempt_root.starts_with(&self.root) || attempt_root == self.root {
-            return Err(RuntimeError::Integrity("sandbox attempt directory escaped its configured root".into()));
-        }
+        let job_root = ensure_private_child_dir(&self.root, &self.root.join(job.to_string()))?;
+        let attempt_root = ensure_private_child_dir(&job_root, &job_root.join(attempt.to_string()))?;
         let expected_input = attempt_root.join("input");
         if request.immutable_input != expected_input {
             return Err(RuntimeError::Integrity("immutable input path does not match its job/attempt identity".into()));
         }
-        if !expected_input.exists() {
-            fs::create_dir(&expected_input)?;
-        }
-        let immutable_input = fs::canonicalize(&expected_input)?;
-        if !immutable_input.is_dir() || !immutable_input.starts_with(&self.root) {
+        let immutable_input = ensure_private_child_dir(&attempt_root, &expected_input)?;
+        if !immutable_input.is_dir() {
             return Err(RuntimeError::Integrity("immutable input must be a directory inside the configured sandbox root".into()));
         }
         let expected_workspace = attempt_root.join("workspace");
         if request.writable_overlay != expected_workspace {
             return Err(RuntimeError::Integrity("sandbox workspace path does not match its job/attempt identity".into()));
         }
-        if !expected_workspace.exists() {
-            fs::create_dir(&expected_workspace)?;
-        }
-        let workspace = fs::canonicalize(expected_workspace)?;
-        if !workspace.starts_with(&self.root) || workspace == self.root {
-            return Err(RuntimeError::Integrity("sandbox workspace escaped its configured root".into()));
-        }
+        let workspace = ensure_private_child_dir(&attempt_root, &expected_workspace)?;
 
         #[cfg(unix)]
         {
