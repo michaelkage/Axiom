@@ -1,6 +1,6 @@
 "use strict";
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs/promises"),os=require("node:os"),path=require("node:path");
-const {createWorkerHost}=require("./host.cjs");
+const {createWorkerHost,createOmniRouteOpenCodeConfig}=require("./host.cjs");
 async function fixture(opts={}){const dataDirectory=await fs.mkdtemp(path.join(os.tmpdir(),"axiom-worker-host-"));const token="test-token-with-at-least-thirty-two-characters";const host=createWorkerHost({token,dataDirectory,maxConcurrent:opts.maxConcurrent,provisionWorkspace:async j=>({workspacePath:path.join(dataDirectory,"ws-"+j.id)}),runWorker:opts.runWorker || (async (_j,_w,emit) => {emit("worker started");return {summary:"completed",exitCode:0};})});const address=await host.start({port:0});const base="http://127.0.0.1:"+address.port;const request=(route,options={})=>fetch(base+route,{...options,headers:{authorization:"Bearer "+token,...(options.headers||{})}});return {host,dataDirectory,request,base};}
 const payload=(extra={})=>({idempotencyKey:"request-unique-1",taskId:"task-1",title:"Implement endpoint",prompt:"Implement endpoint",repositoryUrl:"https://github.com/acme/project.git",branch:"main",...extra});
 test("requires a strong bearer token",()=>assert.throws(()=>createWorkerHost({token:"short"}),/at least 32/));
@@ -108,4 +108,19 @@ test("failed jobs can be retried with an explicit prompt in a fresh isolated job
   assert.equal(retried.status,"queued");
   const duplicate=await f.request("/v1/jobs/"+job.id+"/retry",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({idempotencyKey:"retry-"+job.id,prompt:"Retry the implementation safely"})});
   assert.equal((await duplicate.json()).id,retried.id);
+});
+
+test("builds remote OpenCode provider configuration from explicit Worker Host OmniRoute settings",()=>{
+  const config=JSON.parse(createOmniRouteOpenCodeConfig({AXIOM_OMNIROUTE_BASE_URL:"https://models.example.test/v1",AXIOM_OMNIROUTE_MODEL:"openai/gpt-test",AXIOM_OMNIROUTE_API_KEY:"remote-secret"}));
+  assert.equal(config.model,"omniroute/openai/gpt-test");
+  assert.equal(config.provider.omniroute.options.baseURL,"https://models.example.test/v1");
+  assert.equal(config.provider.omniroute.options.apiKey,"remote-secret");
+  assert.equal(config.provider.omniroute.npm,"@ai-sdk/openai-compatible");
+});
+test("does not create remote OmniRoute config unless the Worker Host is explicitly configured",()=>{
+  assert.equal(createOmniRouteOpenCodeConfig({}),null);
+});
+test("rejects insecure non-loopback remote OmniRoute endpoints",()=>{
+  assert.throws(()=>createOmniRouteOpenCodeConfig({AXIOM_OMNIROUTE_BASE_URL:"http://models.example.test"}),/HTTPS/);
+  assert.throws(()=>createOmniRouteOpenCodeConfig({AXIOM_OMNIROUTE_BASE_URL:"https://user:pass@models.example.test"}),/must not contain credentials/);
 });
