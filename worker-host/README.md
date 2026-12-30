@@ -8,6 +8,18 @@ Install Git and the OpenCode CLI on the host. Configure repository access using 
 
 Run npm start from this directory. The default bind address is 127.0.0.1. For remote clients, bind only to a private interface behind TLS termination and a firewall. The service does not provide TLS itself.
 
+## Remote OmniRoute model routing
+
+The Worker Host can route its OpenCode worker through an explicitly configured OmniRoute-compatible endpoint. Configure these variables on the Worker Host process (not in job submissions):
+
+- `AXIOM_OMNIROUTE_BASE_URL`: HTTPS endpoint URL; plain HTTP is accepted only for loopback testing.
+- `AXIOM_OMNIROUTE_MODEL`: model identifier exposed by the endpoint (defaults to `auto`).
+- `AXIOM_OMNIROUTE_API_KEY`: optional provider credential, held only in the Worker Host environment and injected into the child OpenCode configuration.
+
+When the base URL is absent, the runner does not override OpenCode provider configuration. The endpoint rejects embedded URL credentials, query strings, and fragments. Do not submit provider credentials in job payloads or prompts. Configure the remote endpoint independently of the desktop OmniRoute process: a desktop-local loopback URL is not reachable from a separately deployed Worker Host. Use a private reachable endpoint with TLS and network policy appropriate to the host.
+
+This configures the current OpenCode runner; it does not yet route jobs through the Rust Linux sandbox runtime. The Worker Host must still be deployed on a compatible Linux host and integrated with the Rust runtime before claiming OS-level isolation.
+
 ## Protocol v1
 
 - GET /v1/health: protocol compatibility.
