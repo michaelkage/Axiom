@@ -387,6 +387,39 @@ mod tests {
     fn linux_policy_accepts_only_ephemeral_network_denied_execution() {
         assert!(LinuxSandboxAdapter::require_policy(&request()).is_ok());
     }
+
+    #[test]
+    fn sandbox_directory_helper_creates_only_directories_beneath_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let child = root.join("job");
+        let created = ensure_private_child_dir(&root, &child).unwrap();
+        assert_eq!(created, child);
+        assert!(created.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_directory_helper_rejects_symlinked_child() {
+        use std::os::unix::fs::symlink;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let outside = temporary.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link = root.join("job");
+        symlink(&outside, &link).unwrap();
+
+        assert!(ensure_private_child_dir(&root, &link).is_err());
+        assert_eq!(fs::canonicalize(&outside).unwrap(), fs::canonicalize(&link).unwrap());
+    }
+
+    #[test]
+    fn sandbox_directory_helper_rejects_nested_or_parent_paths() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        assert!(ensure_private_child_dir(&root, &root.join("nested/job")).is_err());
+        assert!(ensure_private_child_dir(&root, &root.join("..")).is_err());
+    }
 }
 
 impl crate::sandbox_backend::workload_sealed::Sealed for LinuxSandboxWorkload {}
