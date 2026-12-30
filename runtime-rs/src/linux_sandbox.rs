@@ -304,10 +304,12 @@ impl LinuxSandboxWorkload {
             .arg("--ro-bind").arg("/bin").arg("/bin")
             .arg("--dev").arg("/dev")
             .arg("--proc").arg("/proc")
-            .arg("--size").arg(budget.max_storage_bytes.to_string())
+            .arg("--dir").arg(&workspace)
             // Bind the exact attempt workspace populated from the Worker Host
             // provisioned checkout. Do not substitute an empty tmpfs here.
             .arg("--bind").arg(&sandbox.workspace).arg(&workspace)
+            .arg("--dir").arg("/tmp")
+            .arg("--size").arg(budget.max_storage_bytes.to_string())
             .arg("--tmpfs").arg("/tmp")
             .arg("--ro-bind").arg(&sandbox.immutable_input).arg(&input);
 
