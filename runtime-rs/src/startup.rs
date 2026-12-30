@@ -25,6 +25,8 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct LinuxRuntimeConfig {
     pub workspace_root: PathBuf,
+    /// Trusted root containing Worker Host provisioned workspaces keyed by UUID.
+    pub provisioned_workspace_root: Option<PathBuf>,
     pub cgroup_root: PathBuf,
     pub cgroup_exec: PathBuf,
     pub bubblewrap: PathBuf,
@@ -83,12 +85,16 @@ impl LinuxExecutionRuntime {
             config.workload_executable,
             config.workload_arguments,
         ));
-        let backend = Arc::new(SandboxedExecutionBackend::new(
+        let mut backend = SandboxedExecutionBackend::new(
             adapter,
             workload,
             artifacts,
             &workspace_root,
-        ));
+        );
+        if let Some(root) = config.provisioned_workspace_root {
+            backend = backend.with_provisioned_workspace_root(root)?;
+        }
+        let backend = Arc::new(backend);
         let (pool, recovered) = LeaseSupervisor::recover_and_start_pool(
             Arc::clone(&store),
             backend,

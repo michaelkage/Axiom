@@ -5,7 +5,7 @@
 //! adapter contract itself is an OS sandbox: deployments must supply a
 //! platform implementation that actually enforces the requested controls.
 
-use std::{fs, io::Read, path::PathBuf, sync::Arc};
+use std::{fs, io::Read, path::{Path, PathBuf}, sync::Arc};
 
 use async_trait::async_trait;
 use crate::{
@@ -179,11 +179,66 @@ fn remove_attempt_tree(root: &std::path::Path, attempt_root: &std::path::Path) -
     Ok(())
 }
 
+
+struct WorkspaceCopyBudget {
+    files: u64,
+    bytes: u64,
+    max_files: u64,
+    max_bytes: u64,
+}
+
+/// Copy a repository snapshot without following symlinks or preserving hard
+/// links. Every destination inode is newly created inside the attempt mount.
+fn copy_workspace_tree(source: &Path, destination: &Path, budget: &mut WorkspaceCopyBudget) -> RuntimeResult<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == std::ffi::OsStr::new(".") || name == std::ffi::OsStr::new("..") {
+            return Err(RuntimeError::Integrity("invalid workspace entry name".into()));
+        }
+        let source_path = entry.path();
+        let destination_path = destination.join(&name);
+        let metadata = fs::symlink_metadata(&source_path)?;
+        let kind = metadata.file_type();
+        if kind.is_symlink() {
+            return Err(RuntimeError::Integrity(format!("workspace contains a symlink: {}", source_path.display())));
+        }
+        if kind.is_dir() {
+            fs::create_dir(&destination_path)?;
+            copy_workspace_tree(&source_path, &destination_path, budget)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&destination_path, fs::Permissions::from_mode(0o700))?;
+            }
+        } else if kind.is_file() {
+            budget.files = budget.files.checked_add(1).ok_or_else(|| RuntimeError::Integrity("workspace file count overflow".into()))?;
+            budget.bytes = budget.bytes.checked_add(metadata.len()).ok_or_else(|| RuntimeError::Integrity("workspace byte count overflow".into()))?;
+            if budget.files > budget.max_files || budget.bytes > budget.max_bytes {
+                return Err(RuntimeError::InvalidContract("provisioned workspace exceeds file-count or storage budget".into()));
+            }
+            fs::copy(&source_path, &destination_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt, MetadataExt};
+                let executable = metadata.permissions().mode() & 0o111;
+                let mode = if executable != 0 { 0o700 } else { 0o600 };
+                fs::set_permissions(&destination_path, fs::Permissions::from_mode(mode))?;
+                let _ = metadata.nlink();
+            }
+        } else {
+            return Err(RuntimeError::Integrity(format!("workspace contains a special file: {}", source_path.display())));
+        }
+    }
+    Ok(())
+}
+
 pub struct SandboxedExecutionBackend {
     adapter: Arc<dyn SandboxAdapter>,
     workload: Arc<dyn SandboxWorkload>,
     artifacts: Arc<FileArtifactStore>,
     workspace_root: PathBuf,
+    provisioned_workspace_root: Option<PathBuf>,
 }
 
 impl SandboxedExecutionBackend {
@@ -193,7 +248,54 @@ impl SandboxedExecutionBackend {
         artifacts: Arc<FileArtifactStore>,
         workspace_root: impl Into<PathBuf>,
     ) -> Self {
-        Self { adapter, workload, artifacts, workspace_root: workspace_root.into() }
+        Self { adapter, workload, artifacts, workspace_root: workspace_root.into(), provisioned_workspace_root: None }
+    }
+
+    /// Enable importing a provisioned Worker Host workspace by opaque UUID.
+    /// The job contract supplies only the UUID; the host root remains trusted
+    /// startup configuration and arbitrary host paths are never accepted.
+    pub fn with_provisioned_workspace_root(mut self, root: impl Into<PathBuf>) -> RuntimeResult<Self> {
+        let root = root.into();
+        fs::create_dir_all(&root)?;
+        let canonical = fs::canonicalize(&root)?;
+        if !canonical.is_dir() {
+            return Err(RuntimeError::InvalidContract("provisioned workspace root must be a directory".into()));
+        }
+        self.provisioned_workspace_root = Some(canonical);
+        Ok(self)
+    }
+
+    fn import_provisioned_workspace(
+        &self,
+        contract: &crate::contract::JobContract,
+        destination: &Path,
+    ) -> RuntimeResult<()> {
+        let Some(root) = &self.provisioned_workspace_root else {
+            if contract.labels.contains_key("axiom_workspace_id") {
+                return Err(RuntimeError::InvalidContract("Worker Host workspace was supplied but workspace import is not configured".into()));
+            }
+            return Ok(());
+        };
+        let Some(id) = contract.labels.get("axiom_workspace_id") else { return Ok(()); };
+        let id = uuid::Uuid::parse_str(id)
+            .map_err(|_| RuntimeError::InvalidContract("axiom_workspace_id must be a UUID".into()))?;
+        let source = root.join(id.to_string());
+        let metadata = fs::symlink_metadata(&source)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(RuntimeError::Integrity("provisioned workspace must be a real directory".into()));
+        }
+        let canonical = fs::canonicalize(&source)?;
+        if canonical.parent() != Some(root.as_path()) {
+            return Err(RuntimeError::Integrity("provisioned workspace escaped its configured root".into()));
+        }
+        let mut budget = WorkspaceCopyBudget {
+            files: 0,
+            bytes: 0,
+            max_files: 100_000,
+            max_bytes: contract.budget.max_storage_bytes,
+        };
+        copy_workspace_tree(&canonical, destination, &mut budget)?;
+        Ok(())
     }
 
     async fn create_sandbox(
@@ -267,6 +369,9 @@ impl ExecutionBackend for SandboxedExecutionBackend {
 
         let mut cleanup_guard = SandboxCleanupGuard::new(Arc::clone(&self.adapter), sandbox.clone());
         let result = async {
+            if let Err(error) = self.import_provisioned_workspace(&request.contract, &sandbox.workspace) {
+                return Err(ExecutionError::Backend(format!("provisioned workspace import failed: {error}")));
+            }
             if context.is_cancelled() {
                 return Err(ExecutionError::Cancelled);
             }
@@ -557,5 +662,48 @@ mod tests {
         assert_eq!(store.get(lease.job_id).unwrap().unwrap().state, JobState::OutputSealed);
         store.verify_ledger(lease.job_id).unwrap();
         pool.shutdown().await;
+    }
+}
+
+
+#[cfg(test)]
+mod provisioned_workspace_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn provisioned_workspace_copy_materializes_regular_files_in_attempt_workspace() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        fs::create_dir(source.path().join("src")).unwrap();
+        let mut file = fs::File::create(source.path().join("src/main.rs")).unwrap();
+        file.write_all(b"fn main() {}").unwrap();
+        let mut budget = WorkspaceCopyBudget { files: 0, bytes: 0, max_files: 10, max_bytes: 1024 };
+        copy_workspace_tree(source.path(), destination.path(), &mut budget).unwrap();
+        assert_eq!(fs::read(destination.path().join("src/main.rs")).unwrap(), b"fn main() {}");
+        assert_eq!(budget.files, 1);
+        assert_eq!(budget.bytes, 12);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provisioned_workspace_copy_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        symlink(outside.path(), source.path().join("escape")).unwrap();
+        let mut budget = WorkspaceCopyBudget { files: 0, bytes: 0, max_files: 10, max_bytes: 1024 };
+        assert!(copy_workspace_tree(source.path(), destination.path(), &mut budget).is_err());
+        assert!(!destination.path().join("escape").exists());
+    }
+
+    #[test]
+    fn provisioned_workspace_copy_enforces_file_and_byte_limits() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("large.bin"), vec![0u8; 32]).unwrap();
+        let mut budget = WorkspaceCopyBudget { files: 0, bytes: 0, max_files: 1, max_bytes: 8 };
+        assert!(copy_workspace_tree(source.path(), destination.path(), &mut budget).is_err());
     }
 }
