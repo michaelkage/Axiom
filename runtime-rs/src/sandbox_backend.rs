@@ -96,9 +96,42 @@ fn stage_contract(
     attempt_root: &std::path::Path,
     contract: &crate::contract::JobContract,
 ) -> RuntimeResult<()> {
-    fs::create_dir_all(attempt_root)?;
     let canonical_workspace = fs::canonicalize(workspace_root)?;
-    let canonical_root = fs::canonicalize(attempt_root)?;
+    if !attempt_root.starts_with(&canonical_workspace) {
+        return Err(RuntimeError::Integrity(
+            "attempt path is not lexically beneath the configured workspace root".into(),
+        ));
+    }
+    let relative = attempt_root.strip_prefix(&canonical_workspace)
+        .map_err(|_| RuntimeError::Integrity("invalid attempt path".into()))?;
+    let mut components = relative.components();
+    let job_component = components.next()
+        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+        .ok_or_else(|| RuntimeError::Integrity("invalid job workspace component".into()))?;
+    let attempt_component = components.next()
+        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+        .ok_or_else(|| RuntimeError::Integrity("invalid attempt workspace component".into()))?;
+    if components.next().is_some() {
+        return Err(RuntimeError::Integrity("unexpected nested attempt path".into()));
+    }
+
+    // Never use create_dir_all on a job-controlled path: it follows symlinks.
+    // The job directory may already exist, but must be a real directory.
+    let job_root = canonical_workspace.join(job_component);
+    match fs::symlink_metadata(&job_root) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() =>
+            return Err(RuntimeError::Integrity("job workspace is not a real directory".into())),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&job_root)?,
+        Err(error) => return Err(error.into()),
+    }
+    let canonical_job = fs::canonicalize(&job_root)?;
+    if !canonical_job.starts_with(&canonical_workspace) || canonical_job == canonical_workspace {
+        return Err(RuntimeError::Integrity("job workspace resolves outside the configured root".into()));
+    }
+    let attempt_root = canonical_job.join(attempt_component);
+    fs::create_dir(&attempt_root)?;
+    let canonical_root = fs::canonicalize(&attempt_root)?;
     if !canonical_root.starts_with(&canonical_workspace) || canonical_root == canonical_workspace {
         return Err(RuntimeError::Integrity(
             "attempt input directory resolves outside the configured workspace root".into(),
