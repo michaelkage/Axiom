@@ -61,5 +61,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run unit tests
         run: cargo test --all-targets
+      - name: Compile performance benchmarks
+        run: cargo bench --bench runtime_hot_paths --no-run
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features -- -D clippy::correctness -D clippy::suspicious
